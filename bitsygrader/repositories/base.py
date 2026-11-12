@@ -37,7 +37,7 @@ class BaseRepository(Generic[T]):
     def get(self, id: str) -> Optional[T]:
         with self.db_manager.get_session() as session:
             try:
-                instance = session.query(self.model).get(id)
+                instance = session.get(self.model, id)
                 return instance
             except SQLAlchemyError as e:
                 raise DatabaseError(f"Failed to retrieve {self.model.__name__} with id {id}: {str(e)}") from e
@@ -53,7 +53,7 @@ class BaseRepository(Generic[T]):
     def update(self, id: str, **kwargs) -> Optional[T]:
         with self.db_manager.get_session() as session:
             try:
-                instance = session.query(self.model).get(id)
+                instance = session.get(self.model, id)
                 if not instance:
                     return None
                 for key, value in kwargs.items():
@@ -68,7 +68,7 @@ class BaseRepository(Generic[T]):
     def delete(self, id: str) -> None:
         with self.db_manager.get_session() as session:
             try:
-                instance = session.query(self.model).get(id)
+                instance = session.get(self.model, id)
                 if not instance:
                     return None
                 session.delete(instance)

@@ -8,10 +8,11 @@ from nbconvert.preprocessors import Preprocessor
 class BaseProcessor(Preprocessor):
 
     def __init__(self, config: Optional[Dict[str, Any]] = None, **kw):
+        custom_logger = kw.pop("logger", None)
         super().__init__(**kw)
 
         self.params = config or {}
-        self.log = logging.getLogger(__name__)
+        self.log = custom_logger or logging.getLogger(__name__)
 
     @abstractmethod
     def preprocess(self, nb: nbformat.NotebookNode, resources: Dict[str, Any]) -> Tuple[nbformat.NotebookNode, Dict[str, Any]]:
