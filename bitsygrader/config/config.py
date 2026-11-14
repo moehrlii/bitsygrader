@@ -1,38 +1,42 @@
-from traitlets import Instance, Bool, Enum, Integer
+from traitlets import Bool, Enum, Float, Instance, Integer
 from traitlets.config import Configurable, Unicode
 
 
 class DatabaseConfig(Configurable):
     uri = Unicode(
         "sqlite:///bitsygrader.db",
-        help="Database URI for BitsyGrader."
+        help="Database URI for BitsyGrader.",
     ).tag(config=True)
     echo = Bool(False, help="Echo queries to the console for debugging.").tag(config=True)
-    asset_path = Unicode(
-        "assets",
-        help="Path to store assets for the assignments.",
-        allow_none=True,
+    auto_migrate = Bool(
+        True,
+        help="Automatically apply database schema migrations at startup.",
+    ).tag(config=True)
+    thread_pool_workers = Integer(
+        8,
+        help="Number of worker threads used to offload synchronous database calls from the asyncio event loop.",
     ).tag(config=True)
 
-    
-    """
-    on_resubmission = Enum(
-        values=["delete", "archive"],
-        default_value="delete",
-        help="Action to take on resubmission of an assignment. "
-             "'delete' will remove the previous submission, 'archive' will keep it for reference."
-    )
-    """
+
+class StorageConfig(Configurable):
+    backend_class = Unicode(
+        "bitsygrader.core.storage.local.LocalStorageBackend",
+        help="Python path to the StorageBackend implementation.",
+    ).tag(config=True)
+    root_path = Unicode(
+        "assets",
+        help="Root directory or prefix for stored assignment assets.",
+    ).tag(config=True)
 
 
 class LTISyncTaskConfig(Configurable):
     enabled = Bool(
         False,
-        help="Enable/disable the LTI sync task."
+        help="Enable/disable the LTI sync task.",
     ).tag(config=True)
     interval = Unicode(
         "5m",
-        help="Interval for the LTI sync task."
+        help="Interval for the LTI sync task.",
     ).tag(config=True)
 
 
@@ -41,33 +45,34 @@ class LTIConfig(Configurable):
 
     lms_url = Unicode(
         "",
-        help="LMS URL for LTI integration."
+        help="LMS URL for LTI integration.",
     ).tag(config=True)
     platform = Enum(
         values=["moodle", "canvas"],
         default_value="moodle",
-        help="LTI platform type."
+        help="LTI platform type.",
     ).tag(config=True)
     client_id = Unicode("", help="LTI client ID for authentication.").tag(config=True)
     token_url = Unicode(
         "",
-        help="Token URL for LTI authentication."
+        help="Token URL for LTI authentication.",
     ).tag(config=True)
     key_path = Unicode(
         "",
-        help="Path to the private key for LTI authentication."
+        help="Path to the private key for LTI authentication.",
     ).tag(config=True)
     lti_url = Unicode(
         "",
-        help="LTI URL for the application."
+        help="LTI URL for the application.",
     ).tag(config=True)
     nrps_url = Unicode(
         "",
-        help="URL for the Names and Roles Provisioning Service (NRPS)."
+        help="URL for the Names and Roles Provisioning Service (NRPS).",
     ).tag(config=True)
 
     sync_task = Instance(
-        LTISyncTaskConfig, allow_none=True,
+        LTISyncTaskConfig,
+        allow_none=True,
     ).tag(config=True)
 
     def __init__(self, **kwargs):
@@ -79,27 +84,50 @@ class LTIConfig(Configurable):
 class AutogradeConfig(Configurable):
     enabled = Bool(
         False,
-        help="Enable/disable autograding for assignments."
+        help="Enable/disable autograding for assignments.",
     ).tag(config=True)
     workers = Integer(
         16,
-        help="Number of workers for autograding tasks. "
-             "More workers can speed up processing but may require more resources."
+        help=(
+            "Number of concurrent workers for autograding tasks. "
+            "More workers can speed up processing but may require more resources."
+        ),
     ).tag(config=True)
-    cooldown_period = Unicode(  # ! TBD
+    cooldown_period = Unicode(
         "1h",
-        help="Cooldown period for autograding after a submission. "
-             "Format: <number><unit>, e.g., '1h' for 1 hour, '30m' for 30 minutes."
+        help=(
+            "Cooldown period for autograding after a submission. "
+            "Format: <number><unit>, e.g., '1h' for 1 hour, '30m' for 30 minutes."
+        ),
     ).tag(config=True)
     executor_class = Unicode(
         "",
         help="Class to handle the execution of autograding tasks. ",
-        allow_none=True
+        allow_none=True,
     ).tag(config=True)
+    poll_interval = Float(
+        1.0,
+        help="Interval in seconds between database polls for queued grading jobs.",
+    ).tag(config=True)
+    lease_seconds = Integer(
+        300,
+        help="Timeout in seconds before a running grading job is reclaimed as stale.",
+    ).tag(config=True)
+    max_attempts = Integer(
+        8,
+        help="Maximum execution attempts for a grading job before marking it failed.",
+    ).tag(config=True)
+    lti_retry_interval = Unicode(
+        "1m",
+        help="Interval for retrying pending or failed LTI grade passbacks.",
+    ).tag(config=True)
+
+    # TODO: Maybe take a more dynamic approach here instead of using hard rules to protect from targeted overloading 
 
 
 class BitsyGraderConfig(Configurable):
     database = Instance(DatabaseConfig, allow_none=True).tag(config=True)
+    storage = Instance(StorageConfig, allow_none=True).tag(config=True)
     lti = Instance(LTIConfig, allow_none=True).tag(config=True)
     autograde = Instance(AutogradeConfig, allow_none=True).tag(config=True)
 
@@ -107,6 +135,8 @@ class BitsyGraderConfig(Configurable):
         super().__init__(**kwargs)
         if self.database is None:
             self.database = DatabaseConfig(parent=self)
+        if self.storage is None:
+            self.storage = StorageConfig(parent=self)
         if self.lti is None:
             self.lti = LTIConfig(parent=self)
         if self.autograde is None:
