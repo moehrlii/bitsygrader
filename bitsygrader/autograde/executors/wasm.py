@@ -1,38 +1,56 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
 import os
 import tempfile
-import logging
-import traceback
-from wasmtime import Config, Engine, Linker, Module, Store, WasiConfig
-from traitlets import Unicode, Integer
-from traitlets.config import Configurable
-import nbformat
-import json
+import uuid
+from collections.abc import Iterable, Sequence
+from pathlib import Path
 
-from bitsygrader.autograde.executors.base import BaseExecutor
+import nbformat
+from traitlets import Integer, Unicode
+from traitlets.config import Configurable
+
+try:
+    from wasmtime import Config, Engine, Linker, Module, Store, WasiConfig
+except ImportError:  # Optional dependency (`wasm-executor` extra)
+    Config = Engine = Linker = Module = Store = WasiConfig = None
+
+from bitsygrader.autograde.executors.base import (
+    BaseExecutor,
+    ExecutionAsset,
+    stage_assets_to_directory,
+)
+from bitsygrader.core.storage import StorageBackend
 
 
 class WasmExecutor(BaseExecutor, Configurable):
     wasm_path = Unicode(
         "",
         help="Path to the Python WASM module.",
-        allow_none=False
+        allow_none=False,
     ).tag(config=True)
 
     stdlib_path = Unicode(
         "",
         help="Path to the Python stdlib WASM module.",
-        allow_none=False
+        allow_none=False,
     ).tag(config=True)
 
     memory_limit = Integer(
         1 << 28,  # 256MB
-        help="Memory limit for the WASM execution in bytes."
+        help="Memory limit for the WASM execution in bytes.",
     ).tag(config=True)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.log = logging.getLogger("WasmExecutor")
 
+        if Config is None:
+            raise RuntimeError("wasmtime is not installed; install bitsygrader[wasm-executor].")
         if not os.path.exists(self.wasm_path):
             raise FileNotFoundError(f"WASM module not found at {self.wasm_path}")
         if not os.path.exists(self.stdlib_path):
@@ -43,138 +61,119 @@ class WasmExecutor(BaseExecutor, Configurable):
     async def execute_cell(self, cell_source, globals_dict=None):
         pass
 
-    async def execute_notebook(self, notebook: nbformat.NotebookNode, cell_ids=None):
-        nb_id = "Unknown"
-        self.log.info(f"Executing NotebookNode name={nb_id} with {len(notebook.cells)} cells")
+    async def execute_notebook(
+        self,
+        notebook: nbformat.NotebookNode,
+        cell_ids: Iterable[str] | None = None,
+        *,
+        assets: Sequence[ExecutionAsset] | None = None,
+        storage: StorageBackend | None = None,
+    ):
+        allowed = set(cell_ids) if cell_ids else None
+        selected_cells = [
+            c
+            for c in notebook.cells
+            if c.cell_type == "code" and (allowed is None or c.id in allowed)
+        ]
 
-        script = self._generate_script(notebook, cell_ids)
+        marker = uuid.uuid4().hex
+        script = self._generate_script([c.source for c in selected_cells], marker)
 
-        results = self._run(script)
-        if results is None:
-            self.log.error("WASM execution failed")
-            return None
+        with tempfile.TemporaryDirectory(prefix="bitsygrader-wasm-") as chroot:
+            chroot_path = Path(chroot)
+            work_dir = chroot_path / "work"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            await stage_assets_to_directory(assets, storage, work_dir)
 
-        cell_results = {}
-        code_cells = [c for c in notebook.cells if c.cell_type == "code"]
-        print(f"Code cells: {code_cells}")
-        for cell, res in zip(code_cells, results):
-            cid = cell.id
-            if cell_ids and cid not in cell_ids:
-                continue
-            cell_results[cid] = {
-                "success": res["success"],
-                "output": res["output"],
-                "error": res["error"]
-            }
+            results = await asyncio.to_thread(self._run, script, marker, chroot_path, work_dir)
+            if results is None:
+                self.log.error("WASM execution failed")
+                return {}
 
-        return cell_results
+            cell_results = {}
+            for cell, res in zip(selected_cells, results):
+                cell_results[cell.id] = {
+                    "success": res["success"],
+                    "output": res["output"],
+                    "error": res["error"],
+                }
+            return cell_results
 
-    # ! TODO: Make it safer against injection attacks :-P
-    def _generate_script(self, notebook, cell_ids):
-        cells = [c.source for c in notebook.cells if c.cell_type == "code"]
-        if cell_ids:
-            cells = [c.source for c in notebook.cells if c.cell_type == "code" and c.id in cell_ids]
+    def _generate_script(self, cell_sources: list[str], marker: str) -> str:
+        # Base64-encode JSON payload and use a per-run random marker to prevent injection & stdout spoofing
+        encoded_cells = base64.b64encode(
+            json.dumps(cell_sources).encode("utf-8")
+        ).decode("ascii")
 
-        script = """
-import sys
-import traceback
-import json
+        return (
+            "import base64, io, json, traceback\n"
+            "from contextlib import redirect_stdout, redirect_stderr\n"
+            f"_cells = json.loads(base64.b64decode({encoded_cells!r}).decode('utf-8'))\n"
+            "_env = {}\n"
+            "_results = []\n"
+            "for _src in _cells:\n"
+            "    _buf = io.StringIO()\n"
+            "    try:\n"
+            "        with redirect_stdout(_buf), redirect_stderr(_buf):\n"
+            "            exec(_src, _env)\n"
+            "        _ok, _err = True, None\n"
+            "    except Exception:\n"
+            "        _ok, _err = False, {'traceback': traceback.format_exc()}\n"
+            "    _results.append({'success': _ok, 'output': _buf.getvalue(), 'error': _err})\n"
+            f"print('---BEGIN_' + {marker!r} + '---')\n"
+            "print(json.dumps(_results))\n"
+            f"print('---END_' + {marker!r} + '---')\n"
+        )
 
-cells = {}
-
-results = []
-for i, cell in enumerate(cells):
-    print(f'START_CELL_{{i}}')
-    try:
-        exec(cell)
-        success = True
-        error = None
-    except Exception as e:
-        success = False
-        error = traceback.format_exc()
-    print(f'END_CELL_{{i}}')
-    results.append({{
-        'success': success,
-        'error': error,
-        'output': ''
-    }})
-
-print('---RESULTS---')
-print(json.dumps(results))
-print('---END_RESULTS---')
-""".format(repr(cells))
-
-        return script
-
-    def _run(self, script):
+    def _run(self, script: str, marker: str, chroot_path: Path, work_dir: Path):
         engine_cfg = Config()
         engine_cfg.static_memory_maximum_size = self.memory_limit
         linker = Linker(Engine(engine_cfg))
         linker.define_wasi()
 
-        if not os.path.exists(self.wasm_path):
-            raise FileNotFoundError(f"WASM module not found at {self.wasm_path}")
         python_module = Module.from_file(linker.engine, self.wasm_path)
 
         config = WasiConfig()
         config.argv = ("python", "-c", script)
-
-        if not os.path.exists(self.stdlib_path):
-            raise FileNotFoundError(f"Python stdlib not found at {self.stdlib_path}")
         config.preopen_dir(self.stdlib_path, "/usr/local/lib/python3.11")
 
-        with tempfile.TemporaryDirectory() as chroot:
-            out_log = os.path.join(chroot, "out.log")
-            err_log = os.path.join(chroot, "err.log")
-            config.stdout_file = out_log
-            config.stderr_file = err_log
-            config.preopen_dir(chroot, chroot)
+        out_log = str(chroot_path / "out.log")
+        err_log = str(chroot_path / "err.log")
+        config.stdout_file = out_log
+        config.stderr_file = err_log
+        config.preopen_dir(str(work_dir), ".")
 
-            store = Store(linker.engine)
-            store.set_wasi(config)
+        store = Store(linker.engine)
+        store.set_wasi(config)
 
-            try:
-                instance = linker.instantiate(store, python_module)
-                start = instance.exports(store)["_start"]
-                start(store)
+        begin_tag = f"---BEGIN_{marker}---"
+        end_tag = f"---END_{marker}---"
 
-                with open(out_log) as f:
-                    output = f.read()
+        try:
+            instance = linker.instantiate(store, python_module)
+            start = instance.exports(store)["_start"]
+            start(store)
 
-                results_json = ""
-                in_results = False
-                outputs = {}
-                current_output = []
-                current_cell = None
-                for line in output.splitlines():
-                    if line == "---RESULTS---":
-                        in_results = True
-                        continue
-                    elif line == "---END_RESULTS---":
-                        in_results = False
-                        continue
-                    elif in_results:
-                        results_json += line
-                        continue
-                    if line.startswith("START_CELL_"):
-                        current_cell = int(line.split('_')[2])
-                        current_output = []
-                    elif line.startswith("END_CELL_"):
-                        if current_cell is not None:
-                            outputs[current_cell] = "\n".join(current_output)
-                            current_cell = None
-                    else:
-                        if current_cell is not None:
-                            current_output.append(line)
+            with open(out_log, encoding="utf-8", errors="replace") as f:
+                output = f.read()
 
-                results = json.loads(results_json)
+            in_results = False
+            json_lines: list[str] = []
+            for line in output.splitlines():
+                if line == begin_tag:
+                    in_results = True
+                    continue
+                if line == end_tag:
+                    in_results = False
+                    break
+                if in_results:
+                    json_lines.append(line)
 
-                for i, res in enumerate(results):
-                    res["output"] = outputs.get(i, "")
-
-                return results
-            except Exception as e:
-                with open(err_log) as f:
-                    error = f.read()
-                self.log.error(f"WASM execution error: {e}\nStderr: {error}")
-                return None
+            return json.loads("".join(json_lines))
+        except Exception as e:
+            err_text = ""
+            if os.path.exists(err_log):
+                with open(err_log, encoding="utf-8", errors="replace") as f:
+                    err_text = f.read()
+            self.log.error("WASM execution error: %s\nStderr: %s", e, err_text)
+            return None
