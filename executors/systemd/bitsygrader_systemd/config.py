@@ -31,13 +31,21 @@ class SystemdExecutorConfig(Configurable):
     ).tag(config=True)
 
     working_directory = Unicode(
-        "/var/lib/bitsygrader/work",
+        "/work",
         help="Working directory exposed to the runner process inside the unit.",
     ).tag(config=True)
 
+    python_executable = Unicode(
+        "",
+        allow_none=True,
+        help=(
+            "Optional Python executable inside the grading environment used to launch the Jupyter-kernel. "
+        ),
+    ).tag(config=True)
+
     runner_entrypoint = Unicode(
-        "python3 -m bitsygrader_systemd.runner",
-        help="Command executed by systemd to process a bundle and emit results.",
+        "python3 -m bitsygrader_systemd.kernel_bootstrap",
+        help="Command/interpreter prefix used to launch the sandboxed kernel bootstrap inside systemd.",
     ).tag(config=True)
 
     unit_slice = Unicode(
@@ -48,12 +56,37 @@ class SystemdExecutorConfig(Configurable):
 
     start_timeout = Integer(
         120,
-        help="Maximum seconds to wait for the transient service to report completion.",
+        help="Maximum seconds allowed for notebook execution before terminating the unit.",
+    ).tag(config=True)
+
+    kernel_startup_timeout = Integer(
+        30,
+        help="Maximum seconds to wait for the Jupyter kernel to bind.",
     ).tag(config=True)
 
     stop_timeout = Integer(
         30,
         help="Grace period before forcefully tearing down lingering units.",
+    ).tag(config=True)
+
+    private_network = Bool(
+        True,
+        help=(
+            "Isolate the transient unit in a private network namespace (PrivateNetwork=yes) "
+            "and restrict sockets to AF_UNIX."
+        ),
+    ).tag(config=True)
+
+    memory_max = Unicode(
+        default_value="",
+        allow_none=True,
+        help="Optional systemd MemoryMax cgroup limit (e.g. '1G') for the transient unit.",
+    ).tag(config=True)
+
+    cpu_quota = Unicode(
+        default_value="",
+        allow_none=True,
+        help="Optional systemd CPUQuota cgroup limit (e.g. '100%') for the transient unit.",
     ).tag(config=True)
 
     preserve_job_artifacts = Bool(
@@ -63,7 +96,7 @@ class SystemdExecutorConfig(Configurable):
 
     result_filename = Unicode(
         "results.json",
-        help="Relative filename storing execution outcomes within the job bundle.",
+        help="Relative filename storing execution outcomes",
     ).tag(config=True)
 
     journal_max_lines = Integer(
