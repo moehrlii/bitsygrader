@@ -23,3 +23,17 @@ class SubmissionStatus(enum.Enum):
     SUBMITTED = "submitted"
     GRADED = "graded"
     ARCHIVED = "archived"
+
+
+class GradingJobStatus(enum.Enum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class LTIPassbackStatus(enum.Enum):
+    PENDING = "pending"
+    DELIVERED = "delivered"
+    FAILED = "failed"
