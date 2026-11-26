@@ -1,26 +1,30 @@
-import time
-from urllib.parse import urlparse
-import uuid
-from typing import Dict, Any, Optional, List
-import re
+from __future__ import annotations
+
+import asyncio
 import logging
+import re
+import time
+import uuid
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+import aiohttp
 
 try:
     import jwt
-    import requests
 
     HAS_DEPENDENCIES = True
 except ImportError:
     HAS_DEPENDENCIES = False
 
 from .config import LTIConfig
-from .models import Assignment, Score, Member
 from .exceptions import (
-    LTIError,
     LTIAuthenticationError,
-    LTIRequestError,
     LTIConfigurationError,
+    LTIError,
+    LTIRequestError,
 )
+from .models import Assignment, Member, Score
 
 logger = logging.getLogger(__name__)
 
@@ -30,13 +34,47 @@ class LTIClient:
     def __init__(self, config: LTIConfig):
         if not HAS_DEPENDENCIES:
             raise LTIConfigurationError(
-                "Required dependencies (PyJWT, requests) not installed"
+                "Required dependency (PyJWT) not installed"
             )
 
         config.validate()
         self.config = config
-        self._access_token = None
-        self._token_expiry = 0
+        self._access_token: Optional[str] = None
+        self._token_expiry: float = 0
+        self._token_lock = asyncio.Lock()
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._session_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        running_loop = asyncio.get_running_loop()
+        if (
+            self._session is None
+            or self._session.closed
+            or self._session_loop is not running_loop
+        ):
+            if self._session is not None and not self._session.closed:
+                try:
+                    await self._session.close()
+                except Exception:
+                    pass
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.config.timeout)
+            )
+            self._session_loop = running_loop
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+        self._session_loop = None
+
+    async def __aenter__(self) -> LTIClient:
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
+        await self.close()
+        return False
 
     def _generate_client_assertion(self) -> str:
         current_time = int(time.time())
@@ -60,83 +98,100 @@ class LTIClient:
         except Exception as e:
             raise LTIAuthenticationError(f"Failed to generate client assertion: {e}")
 
-    def _ensure_access_token(self) -> str:
+    @staticmethod
+    def _oauth_scopes() -> str:
+        return " ".join(
+            [
+                "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem",
+                "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly",
+                "https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly",
+                "https://purl.imsglobal.org/spec/lti-ags/scope/score",
+                "https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly",
+            ]
+        )
+
+    async def _ensure_access_token(self) -> str:
         current_time = time.time()
+        if self._access_token and current_time < self._token_expiry:
+            return self._access_token
 
-        if not self._access_token or current_time >= self._token_expiry:
+        async with self._token_lock:
+            current_time = time.time()
+            if self._access_token and current_time < self._token_expiry:
+                return self._access_token
+
+            client_assertion = self._generate_client_assertion()
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+            data = {
+                "grant_type": "client_credentials",
+                "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                "client_assertion": client_assertion,
+                "scope": self._oauth_scopes(),
+            }
+
+            session = await self._get_session()
             try:
-                client_assertion = self._generate_client_assertion()
-
-                scopes = " ".join(
-                    [
-                        "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem",
-                        "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly",
-                        "https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly",
-                        "https://purl.imsglobal.org/spec/lti-ags/scope/score",
-                        "https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly",
-                    ]
-                )
-
-                headers = {"Content-Type": "application/x-www-form-urlencoded"}
-                data = {
-                    "grant_type": "client_credentials",
-                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-                    "client_assertion": client_assertion,
-                    "scope": scopes,
-                }
-
-                logger.debug(f"Requesting access token from {self.config.token_url}")
-                response = requests.post(
+                logger.debug("Requesting LTI access token from %s", self.config.token_url)
+                async with session.post(
                     self.config.token_url,
                     headers=headers,
                     data=data,
-                    timeout=self.config.timeout,
-                )
-                response.raise_for_status()
+                ) as response:
+                    if not (200 <= response.status < 300):
+                        body = await response.text()
+                        raise LTIAuthenticationError(
+                            f"Token endpoint returned {response.status}: {body}"
+                        )
+                    token_data = await response.json(content_type=None)
+                    self._access_token = token_data["access_token"]
+                    expires_in = int(token_data.get("expires_in", 3600))
+                    self._token_expiry = current_time + max(60, expires_in - 300)
+                    return self._access_token
+            except LTIAuthenticationError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError, KeyError) as e:
+                raise LTIAuthenticationError(f"Failed to obtain access token: {e}") from e
 
-                token_data = response.json()
-                self._access_token = token_data["access_token"]
-                self._token_expiry = current_time + 3000
-
-                logger.debug("Access token obtained successfully")
-
-            except requests.RequestException as e:
-                raise LTIAuthenticationError(f"Failed to obtain access token: {e}")
-
-        return self._access_token
-
-    def _make_authenticated_request(
+    async def _make_authenticated_request(
         self,
         method: str,
         url: str,
         content_type: str,
         payload: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+        accept: Optional[str] = None,
+    ) -> Any:
+        access_token = await self._ensure_access_token()
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": content_type,
+        }
+        if accept:
+            headers["Accept"] = accept
+
+        kwargs: Dict[str, Any] = {"headers": headers}
+        if payload is not None:
+            if method.lower() in {"post", "put"}:
+                kwargs["json"] = payload
+            else:
+                kwargs["data"] = payload
+
+        session = await self._get_session()
         try:
-            access_token = self._ensure_access_token()
-
-            headers = {
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": content_type,
-            }
-
-            logger.debug(f"Making {method.upper()} request to {url}")
-
-            kwargs = {"headers": headers, "url": url, "timeout": self.config.timeout}
-
-            if payload:
-                if method.lower() in ["post", "put"]:
-                    kwargs["json"] = payload
-                else:
-                    kwargs["data"] = payload
-
-            response = requests.request(method, **kwargs)
-            response.raise_for_status()
-
-            return response.json() if response.content else {}
-
-        except requests.RequestException as e:
-            raise LTIRequestError(f"Request failed: {e}")
+            logger.debug("Making %s request to %s", method.upper(), url)
+            async with session.request(method, url, **kwargs) as response:
+                raw = await response.read()
+                if not (200 <= response.status < 300):
+                    text = raw.decode("utf-8", errors="replace")
+                    raise LTIRequestError(
+                        f"LTI request {method.upper()} {url} failed with {response.status}: {text}"
+                    )
+                if not raw:
+                    return {}
+                return await response.json(content_type=None)
+        except LTIRequestError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            raise LTIRequestError(f"Request failed: {e}") from e
 
     def _get_lineitem_path(self, course_id: str, assignment_id: str = None) -> str:
         if assignment_id and (
@@ -184,6 +239,22 @@ class LTIClient:
 
         raise ValueError(f"Could not extract lineitem ID from: {full_id}")
 
+    def _build_assignment_model(self, item: Dict[str, Any]) -> Assignment:
+        assignment = Assignment(
+            id=item["id"],
+            label=item["label"],
+            score_maximum=item["scoreMaximum"],
+            resource_id=item.get("resourceId"),
+            tag=item.get("tag"),
+            submission_start_date_time=item.get("submissionStartDateTime"),
+            submission_end_date_time=item.get("submissionEndDateTime"),
+        )
+        try:
+            assignment.numeric_id = self._extract_lineitem_id(assignment.id)
+        except ValueError:
+            assignment.numeric_id = None
+        return assignment
+
     def _parse_member_data(self, member_data: Dict[str, Any]) -> Member:
         if self.config.platform == "canvas":
             return Member(
@@ -209,48 +280,42 @@ class LTIClient:
                 status=member_data.get("status"),
             )
 
-    def get_assignments(self, course_id: str) -> List[Assignment]:
+    def _parse_memberships_payload(
+        self,
+        data: Dict[str, Any],
+        role_filter: Optional[str] = None,
+    ) -> List[Member]:
+        memberships_data = []
+        if "pageOf" in data and "membershipSubject" in data["pageOf"]:
+            memberships_data = data["pageOf"]["membershipSubject"].get(
+                "membership", []
+            )
+        elif "members" in data:
+            memberships_data = data["members"]
+
+        members = []
+        for member_data in memberships_data:
+            member = self._parse_member_data(member_data)
+            if role_filter:
+                if any(role_filter.lower() in role.lower() for role in member.roles):
+                    members.append(member)
+            else:
+                members.append(member)
+        return members
+
+    # --- LTI Operations ---
+
+    async def get_assignments(self, course_id: str) -> List[Assignment]:
         url = self._get_lineitem_path(course_id)
+        data = await self._make_authenticated_request(
+            "get",
+            url,
+            content_type="application/json",
+            accept="application/vnd.ims.lis.v2.lineitemcontainer+json",
+        )
+        return [self._build_assignment_model(item) for item in (data or [])]
 
-        headers = {
-            "Authorization": f"Bearer {self._ensure_access_token()}",
-            "Accept": "application/vnd.ims.lis.v2.lineitemcontainer+json",
-            "Content-Type": "application/json",
-        }
-
-        try:
-            logger.debug(f"Fetching assignments for course {course_id}")
-            response = requests.get(url, headers=headers, timeout=self.config.timeout)
-            response.raise_for_status()
-
-            assignments_data = response.json()
-            assignments = []
-
-            for item in assignments_data:
-                assignment = Assignment(
-                    id=item["id"],
-                    label=item["label"],
-                    score_maximum=item["scoreMaximum"],
-                    resource_id=item.get("resourceId"),
-                    tag=item.get("tag"),
-                    submission_start_date_time=item.get("submissionStartDateTime"),
-                    submission_end_date_time=item.get("submissionEndDateTime"),
-                )
-
-                try:
-                    assignment.numeric_id = self._extract_lineitem_id(assignment.id)
-                except ValueError:
-                    assignment.numeric_id = None
-
-                assignments.append(assignment)
-
-            logger.debug(f"Retrieved {len(assignments)} assignments")
-            return assignments
-
-        except requests.RequestException as e:
-            raise LTIRequestError(f"Failed to get assignments: {e}")
-
-    def create_assignment(
+    async def create_assignment(
         self,
         course_id: str,
         label: str,
@@ -262,46 +327,24 @@ class LTIClient:
     ) -> Assignment:
         url = self._get_lineitem_path(course_id)
         content_type = "application/vnd.ims.lis.v2.lineitem+json"
-
-        payload = {
+        payload: Dict[str, Any] = {
             "label": label,
             "scoreMaximum": score_maximum,
             "resourceId": resource_id or str(uuid.uuid4()),
         }
-
         if tag:
             payload["tag"] = tag
-
         if submission_start_date_time:
             payload["submissionStartDateTime"] = submission_start_date_time
-
         if submission_end_date_time:
             payload["submissionEndDateTime"] = submission_end_date_time
 
-        logger.debug(f"Creating assignment '{label}' in course {course_id}")
-        assignment_data = self._make_authenticated_request(
+        assignment_data = await self._make_authenticated_request(
             "post", url, content_type, payload
         )
+        return self._build_assignment_model(assignment_data)
 
-        assignment = Assignment(
-            id=assignment_data["id"],
-            label=assignment_data["label"],
-            score_maximum=assignment_data["scoreMaximum"],
-            resource_id=assignment_data.get("resourceId"),
-            tag=assignment_data.get("tag"),
-            submission_start_date_time=assignment_data.get("submissionStartDateTime"),
-            submission_end_date_time=assignment_data.get("submissionEndDateTime"),
-        )
-
-        try:
-            assignment.numeric_id = self._extract_lineitem_id(assignment.id)
-        except ValueError:
-            assignment.numeric_id = None
-
-        logger.info(f"Created assignment '{label}' with ID {assignment.id}")
-        return assignment
-
-    def update_assignment(
+    async def update_assignment(
         self,
         course_id: str,
         assignment_id: str,
@@ -311,40 +354,22 @@ class LTIClient:
     ) -> Assignment:
         url = self._get_lineitem_path(course_id, assignment_id)
         content_type = "application/vnd.ims.lis.v2.lineitem+json"
-
-        payload = {}
+        payload: Dict[str, Any] = {}
         if label is not None:
             payload["label"] = label
         if score_maximum is not None:
             payload["scoreMaximum"] = score_maximum
         if tag is not None:
             payload["tag"] = tag
-
         if not payload:
             raise ValueError("At least one update field must be provided")
 
-        logger.debug(f"Updating assignment {assignment_id} in course {course_id}")
-        assignment_data = self._make_authenticated_request(
+        assignment_data = await self._make_authenticated_request(
             "put", url, content_type, payload
         )
+        return self._build_assignment_model(assignment_data)
 
-        assignment = Assignment(
-            id=assignment_data["id"],
-            label=assignment_data["label"],
-            score_maximum=assignment_data["scoreMaximum"],
-            resource_id=assignment_data.get("resourceId"),
-            tag=assignment_data.get("tag"),
-        )
-
-        try:
-            assignment.numeric_id = self._extract_lineitem_id(assignment.id)
-        except ValueError:
-            assignment.numeric_id = None
-
-        logger.info(f"Updated assignment {assignment_id}")
-        return assignment
-
-    def submit_score(
+    async def submit_score(
         self,
         course_id: str,
         assignment_id: str,
@@ -355,10 +380,7 @@ class LTIClient:
         activity_progress: str = "Completed",
         grading_progress: str = "FullyGraded",
     ) -> Dict[str, Any]:
-        # NOTE: Bug fix: previously used undefined variable 'lineitem_id' causing NameError.
-        # The correct identifier is the passed in 'assignment_id'.
         lineitem_url = self._get_lineitem_path(course_id, assignment_id)
-
         url_parts = lineitem_url.split("?", 1)
         base_url = url_parts[0]
         query_params = url_parts[1] if len(url_parts) > 1 else ""
@@ -368,7 +390,7 @@ class LTIClient:
             url += f"?{query_params}"
         content_type = "application/vnd.ims.lis.v1.score+json"
 
-        payload = {
+        payload: Dict[str, Any] = {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "userId": user_id,
             "scoreGiven": score,
@@ -376,149 +398,58 @@ class LTIClient:
             "activityProgress": activity_progress,
             "gradingProgress": grading_progress,
         }
-
         if score_max is not None:
             payload["scoreMaximum"] = score_max
 
-        logger.debug(
-            f"Submitting score {score} for user {user_id} in assignment {assignment_id}"
-        )
-        result = self._make_authenticated_request("post", url, content_type, payload)
-        logger.info(f"Submitted score {score} for user {user_id}")
+        return await self._make_authenticated_request("post", url, content_type, payload)
 
-        return result
-
-    def get_scores(
+    async def get_scores(
         self, course_id: str, assignment_id: str, user_id: str = None
     ) -> List[Dict[str, Any]]:
         url = f"{self._get_lineitem_path(course_id, assignment_id)}/results"
-
-        headers = {
-            "Authorization": f"Bearer {self._ensure_access_token()}",
-            "Accept": "application/vnd.ims.lis.v2.resultcontainer+json",
-            "Content-Type": "application/json",
-        }
-
         if user_id:
             url += f"?user_id={user_id}"
+        return await self._make_authenticated_request(
+            "get",
+            url,
+            content_type="application/json",
+            accept="application/vnd.ims.lis.v2.resultcontainer+json",
+        )
 
-        try:
-            logger.debug(f"Fetching scores for assignment {assignment_id}")
-            response = requests.get(url, headers=headers, timeout=self.config.timeout)
-            response.raise_for_status()
-
-            scores = response.json()
-            logger.debug(
-                f"Retrieved {len(scores) if isinstance(scores, list) else 'unknown'} scores"
-            )
-            return scores
-
-        except requests.RequestException as e:
-            raise LTIRequestError(f"Failed to get scores: {e}")
-
-    def get_assignment(self, course_id: str, assignment_id: str) -> Assignment:
+    async def get_assignment(self, course_id: str, assignment_id: str) -> Assignment:
         url = self._get_lineitem_path(course_id, assignment_id)
+        data = await self._make_authenticated_request(
+            "get",
+            url,
+            content_type="application/json",
+            accept="application/vnd.ims.lis.v2.lineitem+json",
+        )
+        return self._build_assignment_model(data)
 
-        headers = {
-            "Authorization": f"Bearer {self._ensure_access_token()}",
-            "Accept": "application/vnd.ims.lis.v2.lineitem+json",
-        }
-
-        try:
-            logger.debug(f"Fetching assignment {assignment_id}")
-            response = requests.get(url, headers=headers, timeout=self.config.timeout)
-
-            if response.status_code == 200:
-                assignment_data = response.json()
-                assignment = Assignment(
-                    id=assignment_data["id"],
-                    label=assignment_data["label"],
-                    score_maximum=assignment_data["scoreMaximum"],
-                    resource_id=assignment_data.get("resourceId"),
-                    tag=assignment_data.get("tag"),
-                )
-
-                try:
-                    assignment.numeric_id = self._extract_lineitem_id(assignment.id)
-                except ValueError:
-                    assignment.numeric_id = None
-
-                return assignment
-
-            elif response.status_code == 400:
-                error_details = response.json()
-                raise LTIRequestError(
-                    f"Assignment retrieval error: {error_details.get('reason', 'Unknown error')}"
-                )
-            else:
-                response.raise_for_status()
-
-        except requests.RequestException as e:
-            raise LTIRequestError(f"Failed to get assignment: {e}")
-
-    def delete_assignment(self, course_id: str, assignment_id: str) -> Dict[str, Any]:
+    async def delete_assignment(self, course_id: str, assignment_id: str) -> Dict[str, Any]:
         url = self._get_lineitem_path(course_id, assignment_id)
-        content_type = "application/vnd.ims.lis.v2.lineitem+json"
+        return await self._make_authenticated_request(
+            "delete",
+            url,
+            content_type="application/vnd.ims.lis.v2.lineitem+json",
+        )
 
-        logger.debug(f"Deleting assignment {assignment_id}")
-        result = self._make_authenticated_request("delete", url, content_type)
-        logger.info(f"Deleted assignment {assignment_id}")
-
-        return result
-
-    def get_memberships(
+    async def get_memberships(
         self, course_id: str, role_filter: Optional[str] = None
     ) -> List[Member]:
         url = self._get_nrps_path(course_id)
+        data = await self._make_authenticated_request(
+            "get",
+            url,
+            content_type="application/json",
+            accept="application/vnd.ims.lis.v2.membershipcontainer+json",
+        )
+        return self._parse_memberships_payload(data or {}, role_filter=role_filter)
 
-        headers = {
-            "Authorization": f"Bearer {self._ensure_access_token()}",
-            "Accept": "application/vnd.ims.lis.v2.membershipcontainer+json",
-        }
+    async def get_instructors(self, course_id: str) -> List[Member]:
+        members = await self.get_memberships(course_id)
+        return [m for m in members if m.is_instructor]
 
-        try:
-            logger.debug(f"Fetching memberships for course {course_id} from URL: {url}")
-            response = requests.get(url, headers=headers, timeout=self.config.timeout)
-            response.raise_for_status()
-
-            data = response.json()
-
-            memberships_data = []
-            if "pageOf" in data and "membershipSubject" in data["pageOf"]:
-                memberships_data = data["pageOf"]["membershipSubject"].get(
-                    "membership", []
-                )
-            elif "members" in data:
-                memberships_data = data["members"]
-
-            members = []
-            for member_data in memberships_data:
-                member = self._parse_member_data(member_data)
-
-                if role_filter:
-                    if any(
-                        role_filter.lower() in role.lower() for role in member.roles
-                    ):
-                        members.append(member)
-                else:
-                    members.append(member)
-
-            logger.debug(f"Retrieved {len(members)} members")
-            return members
-
-        except requests.RequestException as e:
-            raise LTIRequestError(f"NRPS request failed: {e}")
-
-    def get_instructors(self, course_id: str) -> List[Member]:
-        members = self.get_memberships(course_id)
-        instructors = [member for member in members if member.is_instructor]
-
-        logger.debug(f"Found {len(instructors)} instructors in course {course_id}")
-        return instructors
-
-    def get_students(self, course_id: str) -> List[Member]:
-        members = self.get_memberships(course_id)
-        students = [member for member in members if member.is_student]
-
-        logger.debug(f"Found {len(students)} students in course {course_id}")
-        return students
+    async def get_students(self, course_id: str) -> List[Member]:
+        members = await self.get_memberships(course_id)
+        return [m for m in members if m.is_student]
