@@ -121,7 +121,9 @@ class ServeCommand(Application):
 
         except KeyboardInterrupt:
             self.log.info("Shutting down BitsyGrader service...")
-            if tornado_app and tornado_app.settings.get("db_mgr"):
+            if tornado_app and hasattr(tornado_app, "shutdown"):
+                IOLoop.current().run_sync(tornado_app.shutdown)
+            elif tornado_app and tornado_app.settings.get("db_mgr"):
                 tornado_app.settings.get("db_mgr").close()
         except Exception as e:
             self.log.error(f"An error occurred while starting the BitsyGrader service: {e}")
