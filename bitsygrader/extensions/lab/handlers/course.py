@@ -1,6 +1,6 @@
 from tornado import web
-from tornado.web import HTTPError
 from tornado.escape import json_decode
+from tornado.web import HTTPError
 
 from bitsygrader.extensions.lab.handlers.base import LabBaseHandler
 from bitsygrader.schemas.course import CreateCourseRequest, UpdateCourseRequest
@@ -18,7 +18,7 @@ class LabCourseListHandler(LabBaseHandler):
 
             self.set_header("Content-Type", "application/json")
             self.set_status(200)
-            self.write(resp.json(by_alias=True))
+            self.write(resp.model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:
@@ -43,7 +43,7 @@ class LabCourseCreateHandler(LabBaseHandler):
 
             self.set_header("Content-Type", "application/json")
             self.set_status(201)
-            self.write(course.json(by_alias=True))
+            self.write(course.model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:
@@ -62,7 +62,7 @@ class LabCourseDeleteHandler(LabBaseHandler):
 
             self.set_header("Content-Type", "application/json")
             self.set_status(200)
-            self.write(resp.json(by_alias=True))
+            self.write(resp.model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:
@@ -87,7 +87,7 @@ class LabCourseUpdateHandler(LabBaseHandler):
 
             self.set_header("Content-Type", "application/json")
             self.set_status(200)
-            self.write(course.json(by_alias=True))
+            self.write(course.model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:
