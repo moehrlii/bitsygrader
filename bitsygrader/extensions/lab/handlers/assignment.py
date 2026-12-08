@@ -1,9 +1,12 @@
 from tornado import web
-from tornado.web import HTTPError
 from tornado.escape import json_decode
+from tornado.web import HTTPError
 
 from bitsygrader.extensions.lab.handlers.base import LabBaseHandler
-from bitsygrader.extensions.lab.schemas.assignment import LabAssignmentCreateRequest, LabAssignmentGenerateRequest
+from bitsygrader.extensions.lab.schemas.assignment import (
+    LabAssignmentCreateRequest,
+    LabAssignmentGenerateRequest,
+)
 from bitsygrader.extensions.lab.schemas.base import LabAPIResponse
 
 
@@ -18,7 +21,8 @@ class LabAssignmentListHandler(LabBaseHandler):
                 raise HTTPError(status_code=500, log_message=error_msg)
 
             self.set_status(200)
-            self.write(resp.json(by_alias=True))
+            self.set_header("Content-Type", "application/json")
+            self.write(resp.model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:
@@ -31,14 +35,19 @@ class LabAssignmentFetchHandler(LabBaseHandler):
     async def get(self, course_id: str, assignment_id: str):
         try:
             solution_param = self.get_argument("solution", default="false").lower()
-            show_solution = solution_param == 'true'
-            resp = await self.assignment_service.fetch_assignment(course_id, assignment_id, solution=show_solution)
+            show_solution = solution_param == "true"
+            resp = await self.assignment_service.fetch_assignment(
+                course_id,
+                assignment_id,
+                solution=show_solution,
+            )
             if not resp.success:
                 error_msg = resp.error or "Failed to fetch assignment"
                 raise HTTPError(status_code=500, log_message=error_msg)
 
             self.set_status(200)
-            self.write(resp.json(by_alias=True))
+            self.set_header("Content-Type", "application/json")
+            self.write(resp.model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:
@@ -62,7 +71,8 @@ class LabAssignmentCreateHandler(LabBaseHandler):
                 raise HTTPError(status_code=500, log_message=error_msg)
 
             self.set_status(201)
-            self.write(assignment.json(by_alias=True))
+            self.set_header("Content-Type", "application/json")
+            self.write(assignment.model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:
@@ -80,8 +90,8 @@ class LabAssignmentDeleteHandler(LabBaseHandler):
                 raise HTTPError(status_code=500, log_message=error_msg)
 
             self.set_status(200)
-            self.write(LabAPIResponse.success_response({}).json(
-                by_alias=True))
+            self.set_header("Content-Type", "application/json")
+            self.write(LabAPIResponse.success_response({}).model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:
@@ -105,7 +115,8 @@ class LabAssignmentGenerateHandler(LabBaseHandler):
                 raise HTTPError(status_code=500, log_message=error_msg)
 
             self.set_status(201)
-            self.write(assignment.json(by_alias=True))
+            self.set_header("Content-Type", "application/json")
+            self.write(assignment.model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:

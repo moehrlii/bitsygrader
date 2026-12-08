@@ -12,12 +12,15 @@ class CourseRepository(BaseRepository[CourseModel]):
     def list_all(self, skip: int = 0, limit: int = 100) -> List[CourseModel]:
         return self.get_all(skip=skip, limit=limit)
 
-    def get_by_lti_id(self, lti_id: str) -> CourseModel:
+    def find_by_lti_id(self, lti_id: str):
         with self.db_manager.get_session() as session:
-            course = session.query(self.model).filter_by(lti_id=lti_id).first()
-            if not course:
-                raise ValueError(f"Course with LTI ID {lti_id} not found.")
-            return course
+            return session.query(self.model).filter_by(lti_id=lti_id).first()
+
+    def get_by_lti_id(self, lti_id: str) -> CourseModel:
+        course = self.find_by_lti_id(lti_id)
+        if not course:
+            raise ValueError(f"Course with LTI ID {lti_id} not found.")
+        return course
 
     def get_progress_by_user_and_course(self, user_id: str, course_id: str) -> float:
         with self.db_manager.get_session() as session:

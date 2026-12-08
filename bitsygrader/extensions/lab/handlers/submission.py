@@ -1,3 +1,5 @@
+import json
+
 from tornado import web
 from tornado.web import HTTPError
 
@@ -11,18 +13,19 @@ class LabAssignmentSubmitHandler(LabBaseHandler):
         try:
             resp = await self.submission_service.submit_assignment(course_id, assignment_id)
             if not resp.success:
-                if "\"message\":" in error_msg:
+                error_msg = resp.error or "Assignment submission failed"
+                if '"message":' in error_msg:
                     try:
-                        import json
                         nested_error = json.loads(error_msg.split(": ", 1)[1])
                         if "error" in nested_error and "message" in nested_error["error"]:
                             error_msg = nested_error["error"]["message"]
-                    except:
+                    except Exception:
                         pass
                 raise HTTPError(status_code=500, log_message=error_msg)
 
             self.set_status(200)
-            self.write(resp.json(by_alias=True))
+            self.set_header("Content-Type", "application/json")
+            self.write(resp.model_dump_json(by_alias=True))
         except HTTPError:
             raise
         except Exception as e:

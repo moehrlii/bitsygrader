@@ -1,29 +1,30 @@
 import json
-import os
-import uuid
 
 import nbformat
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from tornado import web
+from tornado.iostream import StreamClosedError
 from tornado.web import HTTPError
 
-from .base import BaseHandler
-from tornado.web import HTTPError
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.exc import IntegrityError
 from ..core.auth import require_permission
-from ..core.auth.decorators import permission_manager
+from ..core.auth.decorators import _evaluate_permission_sync
 from ..core.exceptions.database import DatabaseError
-from ..schemas.assignment import AssignmentSchema, AssignmentCreateRequest, \
-    AssignmentListResponse
+from ..core.storage import ArchiveAssetEntry, stream_assignment_bundle_tar_gz
+from ..schemas.assignment import (
+    AssignmentCreateRequest,
+    AssignmentListResponse,
+    AssignmentSchema,
+)
 from ..schemas.base import APIResponse, PermissionsSchema
+from .base import BaseHandler
 
 
 class AssignmentCreateHandler(BaseHandler):
 
     @web.authenticated
-    @require_permission('assignment:create')
+    @require_permission("assignment:create")
     async def post(self, course_id, auth_ctx=None):
-        raw_user, user = self.resolve_current_user()
+        raw_user, user = await self.resolve_current_user()
         if not raw_user or not user:
             raise HTTPError(status_code=401, log_message="Unauthorized")
 
@@ -34,20 +35,35 @@ class AssignmentCreateHandler(BaseHandler):
         except Exception as e:
             raise HTTPError(status_code=400, log_message=f"Invalid request: {e}")
 
-        notebooks = self.request.files.get('notebooks')
+        notebooks = self.request.files.get("notebooks")
         if not notebooks:
             raise HTTPError(status_code=400, log_message="No notebook file provided")
 
-        assets = self.request.files.get('assets')
+        assets = self.request.files.get("assets")
 
         try:
-            self.log.info(f"Creating assignment for course {course_id} with metadata: {req_model.model_dump()}")
-            assignment = self.assignment_service.create_assignment(req_model, course_id, notebooks, assets)
+            self.log.info(
+                "Creating assignment for course %s with metadata: %s",
+                course_id,
+                req_model.model_dump(),
+            )
+            assignment = await self.assignment_service.create_assignment(
+                req_model,
+                course_id,
+                notebooks,
+                assets,
+            )
+        except ValueError as e:
+            status_code = 409 if "already exists" in str(e).lower() else 400
+            raise HTTPError(status_code=status_code, log_message=str(e))
         except IntegrityError:
-            raise HTTPError(status_code=409, log_message="Assignment already exists or conflicts with existing data")
+            raise HTTPError(
+                status_code=409,
+                log_message="Assignment already exists or conflicts with existing data",
+            )
         except DatabaseError as e:
             raise HTTPError(status_code=409, log_message=str(e))
-        except Exception as e:
+        except Exception:
             raise HTTPError(status_code=500, log_message="Internal server error")
 
         resp_model = AssignmentSchema.model_validate(assignment)
@@ -61,136 +77,131 @@ class AssignmentListHandler(BaseHandler):
     @web.authenticated
     async def get(self, course_id):
         try:
-            raw_user, user = self.resolve_current_user()
+            raw_user, user = await self.resolve_current_user()
             if not raw_user or not user:
                 raise HTTPError(status_code=401, log_message="Unauthorized")
 
-            items = self.assignment_service.list_assignments(course_id, user)
-            raw_assignments = self.assignment_repo.get_by_course(course_id)
-            visible_ids = [a.id for a in items]
-            visible_raw = [a for a in raw_assignments if a.id in visible_ids]
-
-            with self.db_mgr.get_session() as sess:
-                permissions = permission_manager.get_all_permissions(
-                    user,
-                    sess,
-                    resources={'assignment': visible_raw}
-                )
+            items, permissions = await self.assignment_service.list_assignments_with_permissions(
+                course_id,
+                user,
+            )
 
             response = AssignmentListResponse(
                 assignments=items,
-                permissions=PermissionsSchema.model_validate(permissions)
+                permissions=PermissionsSchema.model_validate(permissions),
             )
             self.set_status(200)
             self.set_header("Content-Type", "application/json")
             self.write(APIResponse.success_response(response).model_dump_json(by_alias=True))
         except IntegrityError:
             raise HTTPError(status_code=409, log_message="Data conflict or constraint violation")
-        except SQLAlchemyError:
+        except (SQLAlchemyError, DatabaseError):
             raise HTTPError(status_code=500, log_message="Internal server error")
 
 
 class AssignmentFetchHandler(BaseHandler):
 
     @web.authenticated
-    @require_permission('assignment:fetch')
+    @require_permission("assignment:fetch")
     async def get(self, course_id, assignment_id, auth_ctx=None):
-        raw_user, user = self.resolve_current_user()
+        raw_user, user = await self.resolve_current_user()
         if not raw_user or not user:
             raise HTTPError(status_code=401, log_message="Unauthorized")
 
+        assignment = auth_ctx["assignment"]
+        if not assignment or assignment.course_id != course_id:
+            raise HTTPError(
+                status_code=404,
+                log_message="Assignment not found or does not belong to this course",
+            )
+
         solution_param = self.get_argument("solution", default="false").lower()
-        show_solution = solution_param == 'true'
+        show_solution = solution_param == "true"
 
         if show_solution:
-            from ..core.auth.decorators import permission_manager
-            if not permission_manager.check(user, 'assignment:fetch_solution', auth_ctx):
-                raise HTTPError(status_code=403, log_message="You do not have permission to view solutions")
-
-        assignment = auth_ctx['assignment']
+            allowed, err_code, err_reason, _ = await self.db_mgr.run_async(
+                _evaluate_permission_sync,
+                self.db_mgr,
+                user,
+                "assignment:fetch_solution",
+                course_id,
+                assignment_id,
+            )
+            if not allowed:
+                raise HTTPError(
+                    status_code=err_code or 403,
+                    log_message=err_reason or "You do not have permission to view solutions",
+                )
 
         try:
-            notebooks, assets = self.assignment_service.fetch_assignment(assignment, show_solution)
+            notebooks, assets = await self.assignment_service.fetch_assignment(
+                assignment,
+                show_solution,
+            )
         except PermissionError as e:
             raise HTTPError(status_code=403, log_message=str(e))
 
-        if not assignment or assignment.course_id != course_id:
-            raise HTTPError(status_code=404, log_message="Assignment not found or does not belong to this course")
-
         # I'm sorry for this... Please forgive me. (╯°□°）╯︵ ┻━┻
-        boundary = f"bitsygrader-boundary-{uuid.uuid4().hex}"
-        self.set_header("Content-Type", f"multipart/mixed; boundary={boundary}")
+        assignment_data = AssignmentSchema.model_validate(assignment).model_dump(mode="json")
+        serialized_notebooks = [
+            (name, nbformat.writes(nb)) for name, nb in notebooks
+        ]
+        archive_assets = [
+            ArchiveAssetEntry(
+                relative_path=asset.path,
+                storage_key=asset.id,
+                size=asset.size,
+            )
+            for asset in assets
+        ]
 
-        response_parts = []
-
-        assignment_data = AssignmentSchema.model_validate(assignment).model_dump(mode='json')
-        metadata_json = json.dumps(assignment_data)
-        response_parts.append(
-            f'--{boundary}\r\n'
-            f'Content-Type: application/json\r\n'
-            f'Content-Disposition: form-data; name="metadata"\r\n\r\n'
-            f'{metadata_json}\r\n'
+        self.set_status(200)
+        self.set_header("Content-Type", "application/gzip")
+        self.set_header(
+            "Content-Disposition",
+            f'attachment; filename="assignment-{assignment.id}.tar.gz"',
         )
 
-        for name, nb in notebooks:
-            notebook_json = nbformat.writes(nb)
-            response_parts.append(
-                f'--{boundary}\r\n'
-                f'Content-Type: application/json\r\n'
-                f'Content-Disposition: form-data; name="notebook"; filename="{name}"\r\n\r\n'
-                f'{notebook_json}\r\n'
-            )
+        try:
+            async for chunk in stream_assignment_bundle_tar_gz(
+                metadata=assignment_data,
+                notebooks=serialized_notebooks,
+                assets=archive_assets,
+                storage=self.storage,
+            ):
+                self.write(chunk)
+                await self.flush()
+        except StreamClosedError:
+            return
 
-        asset_path = self.db_mgr.config.database.asset_path
-        if asset_path:
-            for asset in assets:
-                file_path = os.path.join(asset_path, asset.id)
-                if os.path.exists(file_path):
-                    # Content type (kind of useless in this case)
-                    content_type = "application/octet-stream"
-                    if asset.path.lower().endswith(('.jpg', '.jpeg')):
-                        content_type = "image/jpeg"
-                    elif asset.path.lower().endswith('.png'):
-                        content_type = "image/png"
-                    elif asset.path.lower().endswith('.txt'):
-                        content_type = "text/plain"
-                    elif asset.path.lower().endswith('.csv'):
-                        content_type = "text/csv"
-
-                    # Binary part header
-                    response_parts.append(
-                        f'--{boundary}\r\n'
-                        f'Content-Type: {content_type}\r\n'
-                        f'Content-Disposition: form-data; name="asset"; filename="{asset.path}"\r\n\r\n'
-                    )
-
-                    self.write("".join(response_parts))
-                    response_parts = []
-
-                    with open(file_path, 'rb') as f:
-                        self.write(f.read())
-                    self.write("\r\n")
-
-        response_parts.append(f'--{boundary}--\r\n')
-        self.write("".join(response_parts))
         await self.finish()
 
 
 class AssignmentDeleteHandler(BaseHandler):
 
     @web.authenticated
-    @require_permission('assignment:delete')
+    @require_permission("assignment:delete")
     async def delete(self, course_id, assignment_id, auth_ctx=None):
         try:
-            raw_user, user = self.resolve_current_user()
+            raw_user, user = await self.resolve_current_user()
             if not raw_user or not user:
                 raise HTTPError(status_code=401, log_message="Unauthorized")
 
-            self.assignment_service.delete_assignment(assignment_id, course_id)
+            await self.assignment_service.delete_assignment(assignment_id, course_id)
             self.set_status(200)
             self.set_header("Content-Type", "application/json")
-            self.write(APIResponse.success_response("Assignment deleted").model_dump_json(by_alias=True))
+            self.write(
+                APIResponse.success_response("Assignment deleted").model_dump_json(
+                    by_alias=True
+                )
+            )
         except IntegrityError:
-            raise HTTPError(status_code=409, log_message="Unable to delete assignment, data conflict")
+            raise HTTPError(
+                status_code=409,
+                log_message="Unable to delete assignment, data conflict",
+            )
+        except DatabaseError as e:
+            code = 404 if "not found" in str(e).lower() else 500
+            raise HTTPError(status_code=code, log_message=str(e))
         except SQLAlchemyError:
             raise HTTPError(status_code=500, log_message="Internal server error")

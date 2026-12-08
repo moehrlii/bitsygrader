@@ -10,25 +10,24 @@ ENV_KEY_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 
 
 def ensure_private_directory(path: Path) -> Path:
-
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(path, 0o700)
     return path
 
 
 def render_environment_file(directory: Path, unit_name: str, env: Mapping[str, str]) -> Path:
-
     ensure_private_directory(directory)
     lines: list[str] = []
     for key, value in sorted(env.items()):
         if not ENV_KEY_PATTERN.match(key):
             raise ValueError(f"Environment key '{key}' is not valid")
+        if "\n" in value or "\r" in value:
+            raise ValueError(f"Environment value for '{key}' contains newline characters")
         lines.append(f"{key}={value}")
     lines.append("")
 
     env_path = directory / f"{unit_name}.env"
-    content = "\n".join(lines)
-    env_path.write_text(content, encoding="utf-8")
+    env_path.write_text("\n".join(lines), encoding="utf-8")
     os.chmod(env_path, 0o400)
     return env_path
 
@@ -43,15 +42,14 @@ def build_systemd_run_command(
     slice_name: str | None = None,
     user_mode: bool = False,
 ) -> list[str]:
-
     cmd: list[str] = ["systemd-run"]
     if user_mode:
         cmd.append("--user")
     cmd.extend([
-        "--unit",
-        unit_name,
-        "--working-directory",
-        str(workdir),
+            "--unit",
+            unit_name,
+            "--working-directory",
+            str(workdir),
     ])
 
     if slice_name:
@@ -73,27 +71,33 @@ def build_systemd_run_command(
             for item in value:
                 cmd.append(f"--property={key}={item}")
 
+    cmd.append("--")
     cmd.extend(exec_cmd)
     return cmd
 
 
 async def launch_transient_unit(command: Sequence[str]) -> int:
-
-    process = await asyncio.create_subprocess_exec(*command)
-    return await process.wait()
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, _ = await process.communicate()
+    return process.returncode or 0
 
 
 async def query_unit_state(unit_name: str, *, user_mode: bool = False) -> str:
-
     show_cmd = ["systemctl"]
     if user_mode:
         show_cmd.append("--user")
-    show_cmd.extend([
-        "show",
-        unit_name,
-        "--property=SubState",
-        "--value",
-    ])
+    show_cmd.extend(
+        [
+            "show",
+            unit_name,
+            "--property=SubState",
+            "--value",
+        ]
+    )
     process = await asyncio.create_subprocess_exec(
         *show_cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -106,26 +110,42 @@ async def query_unit_state(unit_name: str, *, user_mode: bool = False) -> str:
 
 
 async def stop_unit(unit_name: str, *, user_mode: bool = False) -> int:
-
     cmd = ["systemctl"]
     if user_mode:
         cmd.append("--user")
     cmd.extend(["stop", unit_name])
-    process = await asyncio.create_subprocess_exec(*cmd)
-    return await process.wait()
+    process = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    rc = await process.wait()
+
+    reset_cmd = ["systemctl"]
+    if user_mode:
+        reset_cmd.append("--user")
+    reset_cmd.extend(["reset-failed", unit_name])
+    reset_proc = await asyncio.create_subprocess_exec(
+        *reset_cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await reset_proc.wait()
+    return rc
 
 
 async def fetch_unit_logs(unit_name: str, lines: int, *, user_mode: bool = False) -> str:
-
     cmd = ["journalctl"]
     if user_mode:
         cmd.append("--user")
-    cmd.extend([
-        f"--unit={unit_name}",
-        "--no-pager",
-        "--output=short",
-        f"--lines={lines}",
-    ])
+    cmd.extend(
+        [
+            f"--unit={unit_name}",
+            "--no-pager",
+            "--output=short",
+            f"--lines={lines}",
+        ]
+    )
     process = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -134,4 +154,4 @@ async def fetch_unit_logs(unit_name: str, lines: int, *, user_mode: bool = False
     stdout, _ = await process.communicate()
     if process.returncode != 0:
         return ""
-    return stdout.decode()
+    return stdout.decode(errors="replace")

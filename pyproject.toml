@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bitsygrader"
-version = "0.0.3"
+version = "0.0.5"
 description = "BitsyGrader - JupyterHub assignment grading service"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -65,6 +65,7 @@ members = [
 
 [project.optional-dependencies]
 systemd = ["bitsygrader-executor-systemd"]
+postgres = ["psycopg2-binary>=2.9.9"]
 
 wasm-executor = [
     "wasmtime>=35.0.0",
@@ -195,6 +196,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = [".", "executors/systemd"]
 markers = [
     "unit: Unit tests (fast, isolated, mocked dependencies)",
     "integration: Integration tests (real database, limited external services)",

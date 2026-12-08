@@ -15,7 +15,7 @@ class Course(Base):
 
     label = Column(String(128), primary_key=True)
     title = Column(String(256), nullable=False)
-    lti_id = Column(String(64), nullable=True)
+    lti_id = Column(String(256), nullable=True)
     active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=utc_now, nullable=False)
 
@@ -34,7 +34,7 @@ class Assignment(Base):
                        nullable=False)
     name = Column(String(256), nullable=False)
     description = Column(Text)
-    lti_id = Column(String(32), nullable=True)
+    lti_id = Column(String(512), nullable=True)
     due_date = Column(DateTime)
     allow_resubmission = Column(Boolean, default=False, nullable=False)
     allow_late_submission = Column(Boolean, default=False, nullable=False)

@@ -1,30 +1,29 @@
-import json
-
-from tornado import web
-from tornado.web import HTTPError
-from tornado.escape import json_decode
 from sqlalchemy.exc import IntegrityError
+from tornado import web
+from tornado.escape import json_decode
+from tornado.web import HTTPError
 
-from .base import BaseHandler
 from ..core.auth import require_permission
-from ..core.auth.decorators import permission_manager
 from ..core.exceptions.database import DatabaseError
 from ..schemas.base import APIResponse
 from ..schemas.course import (
-    CourseSchema,
     CourseListResponse,
-    PermissionsSchema,
+    CourseSchema,
     CreateCourseRequest,
-    CreateCourseResponse, UpdateCourseResponse, UpdateCourseRequest,
+    CreateCourseResponse,
+    PermissionsSchema,
+    UpdateCourseRequest,
+    UpdateCourseResponse,
 )
+from .base import BaseHandler
 
 
 class CourseCreateHandler(BaseHandler):
 
     @web.authenticated
-    @require_permission('course:create')
+    @require_permission("course:create")
     async def post(self, auth_ctx=None):
-        raw_user, user = self.resolve_current_user()
+        raw_user, user = await self.resolve_current_user()
         if not raw_user or not user:
             raise HTTPError(status_code=401, log_message="Unauthorized")
 
@@ -36,9 +35,12 @@ class CourseCreateHandler(BaseHandler):
             raise HTTPError(status_code=400, log_message=f"Invalid request: {e}")
 
         try:
-            course = self.course_service.create_course(req_model)
+            course = await self.course_service.create_course(req_model)
         except IntegrityError:
-            raise HTTPError(status_code=409, log_message="Course with given identifier already exists")
+            raise HTTPError(
+                status_code=409,
+                log_message="Course with given identifier already exists",
+            )
         except DatabaseError as e:
             raise HTTPError(status_code=409, log_message=str(e))
         except Exception:
@@ -54,35 +56,34 @@ class CourseListHandler(BaseHandler):
 
     @web.authenticated
     async def get(self):
-        raw_user, user = self.resolve_current_user()
+        raw_user, user = await self.resolve_current_user()
         if not raw_user or not user:
             self.set_status(401)
             self.set_header("Content-Type", "application/json")
             self.write({"error": "Unauthorized"})
             return
 
-        visible_courses = self.course_service.list_courses(user)
-        with self.db_mgr.get_session() as session:
-            permissions = permission_manager.get_all_permissions(
-                user,
-                session,
-                resources={'course': visible_courses}
-            )
-
+        visible_courses, permissions = await self.course_service.list_courses_with_permissions(
+            user
+        )
         course_schemas = [CourseSchema.model_validate(c) for c in visible_courses]
-
         permissions_model = PermissionsSchema.model_validate(permissions)
-        response_model = CourseListResponse(courses=course_schemas, permissions=permissions_model)
+        response_model = CourseListResponse(
+            courses=course_schemas,
+            permissions=permissions_model,
+        )
         self.set_header("Content-Type", "application/json")
-        self.write(APIResponse.success_response(response_model).model_dump_json(by_alias=True))
+        self.write(
+            APIResponse.success_response(response_model).model_dump_json(by_alias=True)
+        )
 
 
 class CourseUpdateHandler(BaseHandler):
 
     @web.authenticated
-    @require_permission('course:edit')
+    @require_permission("course:edit")
     async def patch(self, course_id: str, auth_ctx=None):
-        raw_user, user = self.resolve_current_user()
+        raw_user, user = await self.resolve_current_user()
         if not raw_user or not user:
             self.set_status(401)
             self.set_header("Content-Type", "application/json")
@@ -99,9 +100,12 @@ class CourseUpdateHandler(BaseHandler):
             return
 
         try:
-            course = self.course_service.update_course(course_id, req_model)
+            course = await self.course_service.update_course(course_id, req_model)
         except IntegrityError:
-            raise HTTPError(status_code=409, log_message="Course update conflicts with existing data")
+            raise HTTPError(
+                status_code=409,
+                log_message="Course update conflicts with existing data",
+            )
         except DatabaseError as e:
             code = 404 if "not found" in str(e).lower() else 409
             raise HTTPError(status_code=code, log_message=str(e))
@@ -116,9 +120,9 @@ class CourseUpdateHandler(BaseHandler):
 class CourseDeleteHandler(BaseHandler):
 
     @web.authenticated
-    @require_permission('course:delete')
+    @require_permission("course:delete")
     async def delete(self, course_id: str, auth_ctx=None):
-        raw_user, user = self.resolve_current_user()
+        raw_user, user = await self.resolve_current_user()
         if not raw_user or not user:
             self.set_status(401)
             self.set_header("Content-Type", "application/json")
@@ -126,9 +130,12 @@ class CourseDeleteHandler(BaseHandler):
             return
 
         try:
-            self.course_service.delete_course(course_id)
+            await self.course_service.delete_course(course_id)
         except IntegrityError:
-            raise HTTPError(status_code=409, log_message="Unable to delete course, it is referenced by existing records")
+            raise HTTPError(
+                status_code=409,
+                log_message="Unable to delete course, it is referenced by existing records",
+            )
         except DatabaseError as e:
             code = 404 if "not found" in str(e).lower() else 409
             raise HTTPError(status_code=code, log_message=str(e))
@@ -137,4 +144,8 @@ class CourseDeleteHandler(BaseHandler):
 
         self.set_status(200)
         self.set_header("Content-Type", "application/json")
-        await self.finish(APIResponse.success_response("Course deleted successfully").model_dump_json(by_alias=True))
+        await self.finish(
+            APIResponse.success_response("Course deleted successfully").model_dump_json(
+                by_alias=True
+            )
+        )

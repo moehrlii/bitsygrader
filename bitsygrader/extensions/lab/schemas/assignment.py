@@ -59,6 +59,7 @@ class LabAssignmentCreateRequest(BaseModel):
     due_date: Optional[datetime] = None
     visible: bool
     allow_resubmission: bool
+    allow_late_submission: bool = False
     show_solutions: ShowSolutionsOption
     lti_sync: bool
 

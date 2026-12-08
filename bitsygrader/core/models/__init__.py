@@ -1,13 +1,27 @@
-from .base import Base as BaseModel
-from .course import Course, Assignment
-from .grade import Grade, Comment
-from .notebook import Notebook, Cell
-from .submission import Submission, NotebookSubmission, CellSubmission
-from .user import User, Enrollment
 from .asset import AssignmentAsset
+from .base import Base as BaseModel
+from .course import Assignment, Course
+from .grade import Comment, Grade
+from .job import DistributedLock, GradingJob, LTIGradeOutbox
+from .notebook import Cell, Notebook
+from .submission import CellSubmission, NotebookSubmission, Submission
+from .user import Enrollment, User
 
 __all__ = [
-    "BaseModel", "Course", "Assignment", "Grade", "Comment", "Notebook", "Cell",
-    "Submission", "NotebookSubmission", "CellSubmission", "User", "Enrollment",
-    "AssignmentAsset"
+    "Assignment",
+    "AssignmentAsset",
+    "BaseModel",
+    "Cell",
+    "CellSubmission",
+    "Comment",
+    "Course",
+    "DistributedLock",
+    "Enrollment",
+    "Grade",
+    "GradingJob",
+    "LTIGradeOutbox",
+    "Notebook",
+    "NotebookSubmission",
+    "Submission",
+    "User",
 ]

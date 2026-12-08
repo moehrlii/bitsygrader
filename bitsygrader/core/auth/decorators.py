@@ -1,12 +1,76 @@
+from __future__ import annotations
+
 import functools
 
+from sqlalchemy.orm import selectinload
 from tornado.web import HTTPError
 
+from ..models import Assignment, Course, Enrollment, Notebook
 from .permissions import PermissionManager
 from .policies import POLICY_STORE
-from ..models import Enrollment, Assignment, Course
 
 permission_manager = PermissionManager(POLICY_STORE)
+
+
+def _evaluate_permission_sync(
+    db_mgr,
+    current_user,
+    action: str,
+    course_id: str | None,
+    assignment_id: str | None,
+) -> tuple[bool, int | None, str | None, dict]:
+    with db_mgr.get_session() as session:
+        context: dict = {"db_session": session}
+
+        if course_id:
+            course = session.query(Course).filter_by(label=course_id).first()
+            if not course:
+                return False, 404, "Course not found.", {}
+            context["course"] = course
+            context["enrollment"] = (
+                session.query(Enrollment)
+                .filter_by(user_id=current_user.id, course_id=course_id, active=True)
+                .first()
+            )
+
+        if assignment_id:
+            assignment = (
+                session.query(Assignment)
+                .options(
+                    selectinload(Assignment.course),
+                    selectinload(Assignment.assets),
+                    selectinload(Assignment.notebooks).selectinload(Notebook.cells),
+                )
+                .filter_by(id=assignment_id)
+                .first()
+            )
+            if not assignment:
+                return False, 404, "Assignment not found.", {}
+            context["assignment"] = assignment
+            if "course" not in context:
+                context["course"] = assignment.course
+                context["enrollment"] = (
+                    session.query(Enrollment)
+                    .filter_by(
+                        user_id=current_user.id,
+                        course_id=assignment.course.label,
+                        active=True,
+                    )
+                    .first()
+                )
+
+            _ = assignment.course
+            _ = list(assignment.assets)
+            for nb in assignment.notebooks:
+                _ = list(nb.cells)
+
+        is_allowed = permission_manager.check(current_user, action, context)
+        if not is_allowed:
+            return False, 403, "You do not have permission to perform this action.", {}
+
+        detached_ctx = {k: v for k, v in context.items() if k != "db_session"}
+        session.expunge_all()
+        return True, None, None, detached_ctx
 
 
 def require_permission(action: str):
@@ -14,38 +78,26 @@ def require_permission(action: str):
     def decorator(handler_method):
         @functools.wraps(handler_method)
         async def wrapper(self, *args, **kwargs):
-            raw_user, current_user = self.resolve_current_user()
+            raw_user, current_user = await self.resolve_current_user()
+
             if not raw_user or not current_user:
                 raise HTTPError(401, reason="Authentication required.")
 
-            context = {'db_session': self.db_session}
-            course_id = kwargs.get('course_id')
-            if course_id:
-                course = self.db_session.query(Course).filter_by(label=course_id).first()
-                if not course: raise HTTPError(404, reason="Course not found.")
-                context['course'] = course
-                context['enrollment'] = self.db_session.query(Enrollment).filter_by(user_id=current_user.id,
-                                                                                    course_id=course_id).first()
+            course_id = kwargs.get("course_id")
+            assignment_id = kwargs.get("assignment_id")
 
-            assignment_id = kwargs.get('assignment_id')
-            if assignment_id:
-                assignment = self.db_session.query(Assignment).filter_by(id=assignment_id).first()
-                if not assignment: raise HTTPError(404, reason="Assignment not found.")
-                context['assignment'] = assignment
-                # If checking an assignment, we need its course context too
-                if 'course' not in context:
-                    context['course'] = assignment.course
-                    context['enrollment'] = self.db_session.query(Enrollment).filter_by(
-                        user_id=current_user.id,
-                        course_id=assignment.course.label
-                    ).first()
-
-            is_allowed = permission_manager.check(current_user, action, context)
-
+            is_allowed, err_code, err_reason, detached_ctx = await self.db_mgr.run_async(
+                _evaluate_permission_sync,
+                self.db_mgr,
+                current_user,
+                action,
+                course_id,
+                assignment_id,
+            )
             if not is_allowed:
-                raise HTTPError(403, reason=f"You do not have permission to perform this action.")
+                raise HTTPError(err_code or 403, reason=err_reason, log_message=err_reason)
 
-            kwargs['auth_ctx'] = context
+            kwargs["auth_ctx"] = detached_ctx
             return await handler_method(self, *args, **kwargs)
 
         return wrapper

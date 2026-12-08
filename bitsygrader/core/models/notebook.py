@@ -93,5 +93,9 @@ class Cell(Base):
             raise ValueError("max_score must be non-negative")
         return value
 
+    @property
+    def display_name(self) -> str:
+        return self.name or self.id
+
     def __repr__(self):
-        return f"Cell(cell_id='{self.cell_id}', type='{self.cell_type.value}')"
+        return f"Cell(id='{self.id}', type='{self.cell_type.value}')"
