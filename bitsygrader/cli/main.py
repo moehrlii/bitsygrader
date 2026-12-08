@@ -20,6 +20,20 @@ class BitsyGraderCLI(Application):
         "%(asctime)s [%(name)s] %(levelname)s | %(module)s.%(funcName)s:%(lineno)d | %(message)s",
         help="Logging format").tag(config=False)
 
+    def parse_command_line(self, argv=None):
+        if argv is None:
+            argv = sys.argv[1:]
+        else:
+            argv = list(argv)
+
+        if argv and argv[0] not in self.subcommands:
+            for idx, token in enumerate(argv):
+                if token in self.subcommands:
+                    argv = [token] + argv[:idx] + argv[idx + 1:]
+                    break
+
+        return super().parse_command_line(argv)
+
     def start(self):
         self._init_logging()
         self._configure_logger(self)
