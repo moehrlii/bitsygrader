@@ -213,6 +213,8 @@ class LTISyncTask:
             student = session.query(User).filter_by(lms_user_id=member.user_id).first()
             if student is None:
                 student = session.get(User, member.user_id)
+            if student is None and member.username:
+                student = session.query(User).filter_by(hub_username=member.username).first()
 
             if student is None:
                 student = User(

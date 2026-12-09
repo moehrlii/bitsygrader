@@ -19,15 +19,46 @@ from ..exceptions.hub import (
 logger = logging.getLogger(__name__)
 
 
+def _normalize_base_url(raw_url: str) -> str:
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    return cleaned.rstrip("/")
+
+
+def _join_service_path(base_url: str, service_name: str, hub_base_path: str = "/") -> str:
+    parsed = urlparse(_normalize_base_url(base_url))
+    existing_path = parsed.path.rstrip("/")
+    norm_hub_base = "/" + hub_base_path.strip("/") if hub_base_path.strip("/") else ""
+    prefix = existing_path if existing_path else norm_hub_base
+    service_path = f"{prefix}/services/{service_name.strip('/')}".replace("//", "/")
+    return f"{parsed.scheme}://{parsed.netloc}{service_path}"
+
+
 class HubApiClient:
-    """Async client for communicating with JupyterHub and the BitsyGrader Hub service."""
+    """Async client for communicating with JupyterHub and the BitsyGrader Hub service.
+
+    Supports both Z2JH in-cluster Kubernetes routing and standalone/local JupyterHub setups.
+    """
 
     STREAM_CHUNK_SIZE = 64 * 1024
 
-    def __init__(self, timeout: int = 30):
+    def __init__(
+        self,
+        timeout: int = 30,
+        *,
+        service_url: Optional[str] = None,
+        hub_api_url: Optional[str] = None,
+        api_token: Optional[str] = None,
+        service_name: Optional[str] = None,
+    ):
         self.timeout = timeout
-        self._api_token: Optional[str] = None
-        self._hub_api_url: Optional[str] = None
+        self._explicit_service_url = service_url.strip() if service_url else None
+        self._api_token: Optional[str] = api_token
+        self._hub_api_url: Optional[str] = hub_api_url
+        self._service_name = service_name
         self._session: Optional[aiohttp.ClientSession] = None
         self._session_loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -50,26 +81,60 @@ class HubApiClient:
         return self._hub_api_url
 
     @property
+    def service_name(self) -> str:
+        if self._service_name:
+            return self._service_name
+        return os.getenv("BITSYGRADER_SERVICE_NAME", "bitsygrader").strip() or "bitsygrader"
+
+    @property
     def service_url(self) -> str:
-        explicit_url = os.getenv("BITSYGRADER_SERVICE_EXTERNAL_URL")
-        if explicit_url:
-            return explicit_url
+        # 1. Explicit configuration or environment override
+        if self._explicit_service_url:
+            return _normalize_base_url(self._explicit_service_url)
 
-        hub_host = os.getenv("JUPYTERHUB_HOST")
-        scheme = "http"
-        if not hub_host:
-            parsed = urlparse(self.hub_api_url)
-            if parsed.hostname:
-                hub_host = parsed.hostname
-            if parsed.scheme:
-                scheme = parsed.scheme
-        if not hub_host:
-            hub_host = "127.0.0.1"
+        for env_key in ("BITSYGRADER_SERVICE_URL", "BITSYGRADER_SERVICE_EXTERNAL_URL"):
+            explicit_url = os.getenv(env_key, "").strip()
+            if explicit_url:
+                return _normalize_base_url(explicit_url)
 
-        port = os.getenv("JUPYTERHUB_PROXY_PORT", "")
-        port_suffix = f":{port}" if port else ""
+        hub_base_url = os.getenv("JUPYTERHUB_BASE_URL", "/")
+        svc_name = self.service_name
 
-        return f"{scheme}://{hub_host}{port_suffix}/services/bitsygrader"
+        # 2. Explicit proxy URL
+        proxy_url = os.getenv("JUPYTERHUB_PROXY_URL", "").strip()
+        if proxy_url:
+            return _join_service_path(proxy_url, svc_name, hub_base_url)
+
+        # 3. JUPYTERHUB_HOST
+        raw_hub_host = os.getenv("JUPYTERHUB_HOST", "").strip()
+        proxy_port = os.getenv("JUPYTERHUB_PROXY_PORT", "").strip()
+        if raw_hub_host:
+            parsed_host = urlparse(_normalize_base_url(raw_hub_host))
+            netloc = parsed_host.netloc
+            if proxy_port and parsed_host.port is None and parsed_host.hostname:
+                netloc = f"{parsed_host.hostname}:{proxy_port}"
+            rebuilt = f"{parsed_host.scheme}://{netloc}{parsed_host.path}"
+            return _join_service_path(rebuilt, svc_name, hub_base_url)
+
+        # 4. Kubernetes / Z2JH in-cluster auto-detection
+        if os.getenv("KUBERNETES_SERVICE_HOST"):
+            port_suffix = f":{proxy_port}" if proxy_port else ""
+            return _join_service_path(
+                f"http://proxy-public{port_suffix}",
+                svc_name,
+                hub_base_url,
+            )
+
+        # 5. Local fallback derived from JUPYTERHUB_API_URL
+        parsed_api = urlparse(_normalize_base_url(self.hub_api_url))
+        scheme = parsed_api.scheme or "http"
+        hostname = parsed_api.hostname or "127.0.0.1"
+        port_suffix = f":{proxy_port}" if proxy_port else ""
+        return _join_service_path(
+            f"{scheme}://{hostname}{port_suffix}",
+            svc_name,
+            hub_base_url,
+        )
 
     async def _get_session(self) -> aiohttp.ClientSession:
         running_loop = asyncio.get_running_loop()

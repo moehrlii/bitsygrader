@@ -18,7 +18,7 @@ class LabCourseService:
             )
             return LabAPIResponse.model_validate(response)
         except Exception as e:
-            return LabAPIResponse.error_response(f"Failed to list courses: {str(e)}")
+            return LabAPIResponse.from_exception(e, "Failed to list courses")
 
     async def create_course(self, course_data: CreateCourseRequest) -> LabAPIResponse:
         try:
@@ -29,7 +29,7 @@ class LabCourseService:
             )
             return LabAPIResponse.model_validate(response)
         except Exception as e:
-            return LabAPIResponse.error_response(f"Failed to create course: {str(e)}")
+            return LabAPIResponse.from_exception(e, "Failed to create course")
 
     async def delete_course(self, course_id: str) -> LabAPIResponse:
         try:
@@ -39,7 +39,7 @@ class LabCourseService:
             )
             return LabAPIResponse.model_validate(response)
         except Exception as e:
-            return LabAPIResponse.error_response(f"Failed to delete course: {str(e)}")
+            return LabAPIResponse.from_exception(e, "Failed to delete course")
 
     async def update_course(self, course_id: str, course_data: UpdateCourseRequest) -> LabAPIResponse:
         try:
@@ -50,4 +50,4 @@ class LabCourseService:
             )
             return LabAPIResponse.model_validate(response)
         except Exception as e:
-            return LabAPIResponse.error_response(f"Failed to update course: {str(e)}")
+            return LabAPIResponse.from_exception(e, "Failed to update course")

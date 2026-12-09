@@ -18,7 +18,7 @@ class LabAssignmentListHandler(LabBaseHandler):
             resp = await self.assignment_service.list_assignments(course_id)
             if not resp.success:
                 error_msg = resp.error or "Failed to list assignments"
-                raise HTTPError(status_code=500, log_message=error_msg)
+                raise HTTPError(status_code=resp.status_code or 500, log_message=error_msg)
 
             self.set_status(200)
             self.set_header("Content-Type", "application/json")
@@ -43,7 +43,7 @@ class LabAssignmentFetchHandler(LabBaseHandler):
             )
             if not resp.success:
                 error_msg = resp.error or "Failed to fetch assignment"
-                raise HTTPError(status_code=500, log_message=error_msg)
+                raise HTTPError(status_code=resp.status_code or 500, log_message=error_msg)
 
             self.set_status(200)
             self.set_header("Content-Type", "application/json")
@@ -68,7 +68,7 @@ class LabAssignmentCreateHandler(LabBaseHandler):
             assignment = await self.assignment_service.create_assignment(course_id, req_model)
             if not assignment.success:
                 error_msg = assignment.error or "Failed to create assignment"
-                raise HTTPError(status_code=500, log_message=error_msg)
+                raise HTTPError(status_code=assignment.status_code or 500, log_message=error_msg)
 
             self.set_status(201)
             self.set_header("Content-Type", "application/json")
@@ -87,7 +87,7 @@ class LabAssignmentDeleteHandler(LabBaseHandler):
             resp = await self.assignment_service.delete_assignment(course_id, assignment_id)
             if not resp.success:
                 error_msg = resp.error or "Failed to delete assignment"
-                raise HTTPError(status_code=500, log_message=error_msg)
+                raise HTTPError(status_code=resp.status_code or 500, log_message=error_msg)
 
             self.set_status(200)
             self.set_header("Content-Type", "application/json")
@@ -112,7 +112,7 @@ class LabAssignmentGenerateHandler(LabBaseHandler):
             assignment = await self.assignment_service.generate_assignment(req_model)
             if not assignment.success:
                 error_msg = assignment.error or "Failed to generate assignment"
-                raise HTTPError(status_code=500, log_message=error_msg)
+                raise HTTPError(status_code=assignment.status_code or 500, log_message=error_msg)
 
             self.set_status(201)
             self.set_header("Content-Type", "application/json")

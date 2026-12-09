@@ -13,10 +13,11 @@ class User(Base):
     __tablename__ = "users"
 
     id = Column(String(128), primary_key=True)
+    hub_username = Column(String(128), nullable=True, unique=True, index=True)
     first_name = Column(String(128))
     last_name = Column(String(128))
     email = Column(String(256)) # * Won't be passed via LTI since the LTI-Authenticator for JupyterHub wants to use the email as the username for some reason which won't work with systemd.
-    lms_user_id = Column(String(128))
+    lms_user_id = Column(String(128), index=True)
     active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=utc_now, nullable=False)
 

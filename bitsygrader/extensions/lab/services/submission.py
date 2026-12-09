@@ -65,4 +65,4 @@ class LabSubmissionService:
             )
             return LabAPIResponse.model_validate(data)
         except Exception as e:
-            return LabAPIResponse.error_response(f"Failed to submit assignment: {str(e)}")
+            return LabAPIResponse.from_exception(e, "Failed to submit assignment")
