@@ -40,12 +40,14 @@ The TypeScript extension contributes course and assignment widgets, Zustand-back
 
 ### Jupyter Server extension
 
-The lab extension is both a proxy and a workspace adapter. It forwards JSON operations using the JupyterHub service token. Fetch operations unpack the service’s multipart response into the current workspace; creation and submission operations read selected local files and upload them as multipart requests.
+The lab extension is both a proxy and a workspace adapter. It forwards JSON operations using the JupyterHub service token. Fetch operations unpack the service’s tar.gz bundle into the current workspace; creation and submission operations read selected local files and upload them as multipart requests.
 
 ### Central service
 
-The Tornado service authenticates requests through `HubAuthenticated`. Repositories create a short-lived SQLAlchemy session for each operation. Database tables are currently created with `metadata.create_all()` at startup.
+The Tornado service authenticates requests through `HubAuthenticated`. Repositories create a short-lived SQLAlchemy session for each operation. Alembic upgrades the database at startup when `DatabaseConfig.auto_migrate` is enabled.
 
 ### Autograding
 
-Submissions enter an in-memory `asyncio.Queue`. A configured number of workers reconstruct notebooks and invoke an executor. Results are stored as one `Grade` per notebook-submission and cell, after which the submission is marked graded and may be passed back to the LMS.
+The API enqueues a grading job in the database. Consumers claim a job with a renewable lease. Each attempt has a fresh token in `grading_jobs.locked_by`, even when the same worker reclaims a job. Completion checks that token and the active lease before replacing grades. The job transition, cell grades, submission status, and optional LTI outbox entry commit together. A late result cannot revive an archived submission or change a replacement attempt’s grades.
+
+The combined service and standalone worker use the same scheduler and grading code. See [process configuration](../user/configuration.md#separate-api-and-worker-processes).

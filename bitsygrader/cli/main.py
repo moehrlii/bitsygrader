@@ -5,6 +5,7 @@ from traitlets import Unicode
 from traitlets.config import Application
 
 from bitsygrader.cli.commands.serve import ServeCommand
+from bitsygrader.cli.commands.worker import WorkerCommand
 
 
 class BitsyGraderCLI(Application):
@@ -13,6 +14,7 @@ class BitsyGraderCLI(Application):
 
     subcommands = {
         'serve': (ServeCommand, "Start the BitsyGrader JupyterHub service."),
+        'worker': (WorkerCommand, "Run grading workers and scheduled LTI tasks."),
     }
 
     log_level = Unicode('DEBUG', help="Logging level").tag(config=True)

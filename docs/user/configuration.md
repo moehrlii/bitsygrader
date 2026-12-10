@@ -5,14 +5,11 @@ BitsyGrader reads a Python configuration file through Traitlets. This page start
 ## Minimal configuration
 
 ```python
-from traitlets.config import get_config
 from bitsygrader.config.config import AutogradeConfig, DatabaseConfig
-
-c = get_config()
 
 database = DatabaseConfig()
 database.uri = "sqlite:////var/lib/bitsygrader/bitsygrader.db"
-database.asset_path = "/var/lib/bitsygrader/assets"
+c.StorageConfig.root_path = "/var/lib/bitsygrader/assets"
 c.BitsyGraderConfig.database = database
 
 autograde = AutogradeConfig()
@@ -61,11 +58,25 @@ c.BitsyGraderConfig.lti = lti
 
 Keep the private key outside the repository and readable only by the service account. See [LMS integration](administration/lti.md) for the synchronization flow and [Connect Moodle](lms/moodle.md) for the complete Moodle registration.
 
+## Separate API and worker processes
+
+By default, `bitsygrader serve` runs the HTTP API, configured grading workers and scheduled LTI tasks in one process. To deploy them separately, use two commands with the same database and assignment asset storage.
+
+```bash
+bitsygrader serve --api-only --config /etc/bitsygrader/bitsygrader_config.py
+bitsygrader worker --config /etc/bitsygrader/bitsygrader_config.py
+```
+
+The API accepts submissions while workers are offline. Enable autograding in the API configuration to queue those submissions. Only the worker needs the configured executor installed. Configure at least one grading worker there. The worker opens no HTTP port and runs the configured roster sync and grade passback retries. The API still uses its LTI client for assignment management.
+
+For deployments on multiple hosts, use a shared PostgreSQL database. With the local storage backend, point `StorageConfig.root_path` on both hosts at the same persistent asset store.
+
 ## Command-line options
 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--config` | `bitsygrader_config.py` | Traitlets configuration file |
+| `serve --api-only` | `false` | Run HTTP without starting executors, roster sync or grade retries |
 | `--host` | `localhost` | Bind address when `JUPYTERHUB_SERVICE_URL` is absent |
 | `--port` | `12345` | Bind port when `JUPYTERHUB_SERVICE_URL` is absent |
 
@@ -75,7 +86,6 @@ Keep the private key outside the repository and readable only by the service acc
 | --- | --- | --- |
 | `uri` | `sqlite:///bitsygrader.db` | SQLAlchemy database URI |
 | `echo` | `false` | Log SQL queries |
-| `asset_path` | `assets` | Storage directory for assignment assets |
 
 Use absolute paths in a service deployment. Back up the asset directory together with the database.
 
@@ -83,14 +93,14 @@ Use absolute paths in a service deployment. Back up the asset directory together
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `enabled` | `false` | Intended autograding feature switch |
-| `workers` | `16` | Number of in-process queue consumers |
-| `cooldown_period` | `1h` | Reserved resubmission cooldown; not yet enforced |
+| `enabled` | `false` | Enable grading job submission |
+| `workers` | `16` | Number of queue consumers per worker or combined process |
+| `cooldown_period` | `1h` | Reserved resubmission cooldown |
 | `executor_class` | empty | Dotted import path of the executor class |
 
 !!! note "Current behavior"
 
-    The service currently starts the autograding subsystem even when `enabled` is false, so `executor_class` must still be configured.
+    Setting an executor class also enables autograding. An API-only process can use `enabled = True` with no executor class.
 
 ## LTI settings
 

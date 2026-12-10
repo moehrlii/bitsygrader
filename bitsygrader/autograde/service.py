@@ -29,6 +29,8 @@ class AutogradingService:
         db_mgr: DatabaseManager,
         lti_client: Optional[LTIClient] = None,
         storage: Optional[StorageBackend] = None,
+        *,
+        load_workers: bool = True,
     ):
         self.config = config
         self.db_mgr = db_mgr
@@ -49,7 +51,7 @@ class AutogradingService:
         worker_count = max(0, int(self.config.autograde.workers or 0))
         self.enabled = bool(self.config.autograde.enabled or executor_class_path)
 
-        if self.enabled and worker_count > 0:
+        if load_workers and self.enabled and worker_count > 0:
             if not executor_class_path:
                 raise ValueError("No executor_class specified in AutogradeConfig")
 
@@ -130,12 +132,12 @@ class AutogradingService:
 
         self.worker_tasks = []
 
-    async def _lease_heartbeat_loop(self, job_id: str, worker_owner: str) -> None:
+    async def _lease_heartbeat_loop(self, job_id: str, claim_token: str) -> None:
         interval = max(1.0, self.queue.lease_seconds / 3.0)
         try:
             while self.running:
                 await asyncio.sleep(interval)
-                renewed = await self.queue.renew_lease(job_id, worker_owner)
+                renewed = await self.queue.renew_lease(job_id, claim_token)
                 if not renewed:
                     break
         except asyncio.CancelledError:
@@ -164,7 +166,7 @@ class AutogradingService:
                     )
 
                     heartbeat_task = asyncio.create_task(
-                        self._lease_heartbeat_loop(job.id, worker_owner)
+                        self._lease_heartbeat_loop(job.id, job.claim_token)
                     )
                     await worker.process_job(job)
 
@@ -173,7 +175,7 @@ class AutogradingService:
                         await asyncio.gather(heartbeat_task, return_exceptions=True)
                         heartbeat_task = None
 
-                    await self._save_results(job, worker_owner)
+                    await self._save_results(job)
 
                 except asyncio.CancelledError:
                     self.log.info("Worker %s cancelled", worker.id)
@@ -181,9 +183,9 @@ class AutogradingService:
                 except Exception as e:
                     self.log.error("Worker %s encountered an error: %s", worker.id, e)
                     job_id = job.id if job else None
-                    if job_id is not None:
+                    if job is not None:
                         try:
-                            await self.queue.fail_job(job_id, str(e))
+                            await self.queue.fail_job(job.id, job.claim_token, str(e))
                         except Exception as fail_err:
                             self.log.error("Failed to record job failure for %s: %s", job_id, fail_err)
                     capture_exception(
@@ -204,7 +206,7 @@ class AutogradingService:
         finally:
             self.log.info("Worker %s stopped", worker.id)
 
-    async def _save_results(self, job: AutogradingJob, worker_owner: str = "") -> None:
+    async def _save_results(self, job: AutogradingJob) -> None:
         try:
             set_span_attributes(
                 {
@@ -216,10 +218,8 @@ class AutogradingService:
             )
             outbox_id = await self.queue.complete_job(
                 job,
-                worker_owner,
                 stage_lti_outbox=bool(self.lti_client is not None),
             )
-            self.log.info("Submission %s graded and persisted", job.submission_id)
 
             if outbox_id and self.lti_client is not None:
                 await self.deliver_lti_outbox_entry(outbox_id)

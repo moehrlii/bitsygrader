@@ -37,8 +37,10 @@ class AutogradingJob:
         submission: Submission,
         *,
         job_id: Optional[str] = None,
+        claim_token: str = "",
     ):
         self.id = job_id or f"job-{submission_id}"
+        self.claim_token = claim_token
         self.submission_id = submission_id
         self.assignment: Assignment = assignment
         self.submission: Submission = submission

@@ -2,7 +2,15 @@
 
 ## Current state
 
-Pytest is configured with unit, integration, contract, API, security, performance, authentication, database, and asyncio markers. The repository does not yet contain test modules, so establishing a test baseline is a priority. I am happy about anybody who could assist there ;-)
+The worker integration tests run against PostgreSQL. Each test migrates a fresh schema and removes it on teardown. Set `BITSYGRADER_TEST_POSTGRES_URI` to a test database where the role can create schemas. Without it, pytest skips these integration tests.
+
+```bash
+uv sync --locked --extra postgres --no-install-workspace
+export BITSYGRADER_TEST_POSTGRES_URI='postgresql://localhost/bitsygrader_test'
+uv run --no-sync pytest -q
+```
+
+The tests cover combined and separate CLI processes, HTTP submission with a simulated Hub token lookup, worker loss, lease recovery, stale completion and failure, and archived submissions. The PostgreSQL CI workflow runs them on pull requests.
 
 ## Recommended validation
 

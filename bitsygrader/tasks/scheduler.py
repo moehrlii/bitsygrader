@@ -15,6 +15,8 @@ class TaskScheduler:
         self.config = config
         self.log = logging.getLogger(__name__)
         self.scheduler = None
+        self._active_tasks: set[asyncio.Task] = set()
+        self._stopping = False
         self._initialize_scheduler()
 
     def _initialize_scheduler(self) -> None:
@@ -27,16 +29,28 @@ class TaskScheduler:
             self.scheduler.start()
             self.log.info("Task scheduler started")
 
-    def shutdown(self) -> None:
+    async def shutdown(self) -> None:
+        self._stopping = True
         if self.scheduler and self.scheduler.running:
             self.scheduler.shutdown()
-            self.log.info("Task scheduler stopped")
+        # TornadoScheduler schedules its own shutdown on the next loop turn.
+        # Cancel and await active LTI calls before the runtime closes their clients.
+        tasks = list(self._active_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.log.info("Task scheduler stopped")
 
     def _wrap_job(self, func: Callable, job_id: str) -> Callable:
         if asyncio.iscoroutinefunction(func):
 
             @functools.wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any):
+                if self._stopping:
+                    return
+                task = asyncio.current_task()
+                self._active_tasks.add(task)
                 try:
                     set_span_attributes(
                         {
@@ -57,6 +71,8 @@ class TaskScheduler:
                         }
                     )
                     raise
+                finally:
+                    self._active_tasks.discard(task)
 
             return async_wrapper
 
