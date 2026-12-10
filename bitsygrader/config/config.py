@@ -69,6 +69,14 @@ class LTIConfig(Configurable):
         "",
         help="URL for the Names and Roles Provisioning Service (NRPS).",
     ).tag(config=True)
+    auth_state_lms_id_claim = Unicode(
+        "",
+        allow_none=True,
+        help=(
+            "Optional dotted path inside JupyterHub auth_state for the LTI user ID (sub), "
+            "e.g. 'lti13_user.sub' or 'oauth_user.sub'. Auto-detected when unset."
+        ),
+    ).tag(config=True)
 
     sync_task = Instance(
         LTISyncTaskConfig,

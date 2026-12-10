@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
 
-from jupyterhub.services.auth import HubAuthenticated
+from jupyterhub.services.auth import HubAuthenticated, UserNotAllowed
 from jupyterhub.utils import url_path_join
 from sqlalchemy.orm import joinedload
 from tornado import httputil
@@ -29,17 +30,62 @@ if TYPE_CHECKING:
     from bitsygrader.hub import BitsyGraderApplication
 
 
-def _extract_lms_user_id_from_auth_state(auth_state: dict, fallback_name: str) -> str:
+def _get_nested_claim(payload: dict, dotted_path: str) -> Optional[str]:
+    current: Any = payload
+    for part in dotted_path.split("."):
+        if not isinstance(current, dict):
+            return None
+        current = current.get(part)
+    if isinstance(current, (str, int)) and str(current).strip():
+        return str(current).strip()
+    return None
+
+
+def _extract_lms_user_id_from_auth_state(
+    auth_state: dict,
+    fallback_name: str,
+    *,
+    claim_path: Optional[str] = None,
+) -> str:
+    if claim_path:
+        configured_val = _get_nested_claim(auth_state, claim_path.strip())
+        if configured_val:
+            return configured_val
+
     for key in ("lti13_user", "lti_user", "oauth_user", "user_info"):
         nested = auth_state.get(key)
         if isinstance(nested, dict):
             sub = nested.get("sub") or nested.get("user_id")
-            if sub and isinstance(sub, str):
-                return sub
+            if sub is not None and str(sub).strip():
+                return str(sub).strip()
+
     direct_sub = auth_state.get("sub") or auth_state.get("lms_user_id")
-    if direct_sub and isinstance(direct_sub, str):
-        return direct_sub
+    if direct_sub is not None and str(direct_sub).strip():
+        return str(direct_sub).strip()
+
     return fallback_name
+
+
+def _extract_profile_from_auth_state(auth_state: dict) -> tuple[str, str, str]:
+    candidates: list[dict] = [auth_state]
+    for key in ("lti13_user", "lti_user", "oauth_user", "user_info"):
+        nested = auth_state.get(key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+
+    first_name = ""
+    last_name = ""
+    email = ""
+
+    for src in candidates:
+        if not first_name:
+            first_name = str(src.get("first_name") or src.get("given_name") or "").strip()
+        if not last_name:
+            last_name = str(src.get("last_name") or src.get("family_name") or "").strip()
+        if not email:
+            email = str(src.get("email") or "").strip()
+
+    return first_name, last_name, email
 
 
 class BaseHandler(HubAuthenticated, RequestHandler):
@@ -88,6 +134,20 @@ class BaseHandler(HubAuthenticated, RequestHandler):
             }
         )
 
+    def check_hub_user(self, user_model: dict):
+        try:
+            return super().check_hub_user(user_model)
+        except UserNotAllowed:
+            service_name = os.getenv("JUPYTERHUB_SERVICE_NAME", "bitsygrader")
+            required_scope = f"access:services!service={service_name}"
+            username = user_model.get("name", "unknown")
+            scopes = user_model.get("scopes", [])
+            msg = (
+                f"JupyterHub token for user '{username}' lacks required scope '{required_scope}'."
+            )
+            self.log.warning("%s (token scopes: %s)", msg, scopes)
+            raise HTTPError(status_code=403, reason="Forbidden", log_message=msg)
+
     async def prepare(self):
         maybe_coro = super().prepare()
         if asyncio.iscoroutine(maybe_coro):
@@ -100,14 +160,28 @@ class BaseHandler(HubAuthenticated, RequestHandler):
         super().on_finish()
         self.db_mgr.remove_session()
 
+    def _configured_lms_claim_path(self) -> Optional[str]:
+        lti_cfg = getattr(self.config, "lti", None) if self.config is not None else None
+        if lti_cfg is None:
+            return None
+        val = getattr(lti_cfg, "auth_state_lms_id_claim", None)
+        return val.strip() if isinstance(val, str) and val.strip() else None
+
     def _lookup_user_sync(self, hub_username: str, lms_id: Optional[str] = None) -> Optional[User]:
         with self.db_mgr.get_session() as session:
             user = (
                 session.query(User)
                 .options(joinedload(User.enrollments))
-                .filter(User.id == hub_username)
+                .filter(User.hub_username == hub_username)
                 .first()
             )
+            if user is None:
+                user = (
+                    session.query(User)
+                    .options(joinedload(User.enrollments))
+                    .filter(User.id == hub_username)
+                    .first()
+                )
             if user is None:
                 user = (
                     session.query(User)
@@ -116,19 +190,38 @@ class BaseHandler(HubAuthenticated, RequestHandler):
                     .first()
                 )
             if user is not None:
+                if not user.hub_username and user.id == hub_username:
+                    user.hub_username = hub_username
+                    session.flush()
                 _ = list(user.enrollments)
                 session.expunge_all()
             return user
 
     def _provision_or_link_user_sync(self, hub_username: str, auth_state: dict) -> Optional[User]:
-        lms_sub = _extract_lms_user_id_from_auth_state(auth_state, hub_username)
+        lms_sub = _extract_lms_user_id_from_auth_state(
+            auth_state,
+            hub_username,
+            claim_path=self._configured_lms_claim_path(),
+        )
+        first_name, last_name, email = _extract_profile_from_auth_state(auth_state)
+
         with self.db_mgr.get_session() as session:
+            # 1. Check if already linked by hub_username
             existing = (
                 session.query(User)
                 .options(joinedload(User.enrollments))
-                .filter(User.lms_user_id == lms_sub)
+                .filter(User.hub_username == hub_username)
                 .first()
             )
+            # 2. Check if pre-synced via NRPS under LTI `sub` (`lms_user_id`)
+            if existing is None:
+                existing = (
+                    session.query(User)
+                    .options(joinedload(User.enrollments))
+                    .filter(User.lms_user_id == lms_sub)
+                    .first()
+                )
+            # 3. Check legacy primary key match
             if existing is None:
                 existing = (
                     session.query(User)
@@ -137,21 +230,27 @@ class BaseHandler(HubAuthenticated, RequestHandler):
                     .first()
                 )
 
-            if existing is None:
+            if existing is not None:
+                if not existing.hub_username:
+                    existing.hub_username = hub_username
+                if lms_sub and not existing.lms_user_id:
+                    existing.lms_user_id = lms_sub
+                if first_name and not existing.first_name:
+                    existing.first_name = first_name
+                if last_name and not existing.last_name:
+                    existing.last_name = last_name
+                if email and not existing.email:
+                    existing.email = email
+                session.flush()
+                session.refresh(existing)
+            else:
                 existing = User(
                     id=hub_username,
+                    hub_username=hub_username,
                     lms_user_id=lms_sub,
-                    first_name=(
-                        auth_state.get("first_name")
-                        or auth_state.get("given_name")
-                        or ""
-                    ),
-                    last_name=(
-                        auth_state.get("last_name")
-                        or auth_state.get("family_name")
-                        or ""
-                    ),
-                    email=auth_state.get("email") or "",
+                    first_name=first_name,
+                    last_name=last_name,
+                    email=email,
                     active=True,
                 )
                 session.add(existing)
@@ -170,7 +269,8 @@ class BaseHandler(HubAuthenticated, RequestHandler):
             set_user(
                 {
                     "id": user.id,
-                    "username": getattr(user, "lms_user_id", None),
+                    "username": getattr(user, "hub_username", None)
+                    or getattr(user, "lms_user_id", None),
                     "is_admin": getattr(user, "is_admin", False),
                 }
             )
@@ -179,7 +279,8 @@ class BaseHandler(HubAuthenticated, RequestHandler):
 
         set_user_context(
             user_id=user.id,
-            username=getattr(user, "lms_user_id", None),
+            username=getattr(user, "hub_username", None)
+            or getattr(user, "lms_user_id", None),
             is_admin=getattr(user, "is_admin", False),
         )
 
@@ -204,25 +305,22 @@ class BaseHandler(HubAuthenticated, RequestHandler):
         user = await self.db_mgr.run_async(self._lookup_user_sync, hub_username)
 
         if not user:
+            auth_state: dict = {}
             try:
                 hub_user = await self.hub_client.query_jupyterhub_api(
                     "GET",
                     url_path_join("users", hub_username),
                 )
+                raw_state = hub_user.get("auth_state") if isinstance(hub_user, dict) else {}
+                if isinstance(raw_state, dict):
+                    auth_state = raw_state
             except Exception as exc:
-                self.log.error(
-                    "Failed to retrieve JupyterHub user %s: %s", hub_username, exc
-                )
-                capture_exception(
+                # Fallback for when the service token lacks `read:users` / `admin:auth_state` or `enable_auth_state` is disabled (like with some Z2JH setups).
+                self.log.warning(
+                    "Could not fetch JupyterHub user metadata/auth_state for '%s' (%s); provisioning user directly from authenticated Hub token.",
+                    hub_username,
                     exc,
-                    tags={"component": "handler_base", "stage": "fetch_hub_user"},
-                    extra={"lms_user_id": hub_username},
                 )
-                return None, None
-
-            auth_state = hub_user.get("auth_state") if isinstance(hub_user, dict) else {}
-            if not isinstance(auth_state, dict):
-                auth_state = {}
 
             try:
                 user = await self.db_mgr.run_async(
@@ -238,13 +336,18 @@ class BaseHandler(HubAuthenticated, RequestHandler):
                         "component": "handler_base",
                         "stage": "auto_provision_user",
                     },
-                    extra={"lms_user_id": hub_username},
+                    extra={"hub_username": hub_username},
                 )
                 return None, None
 
             if not user:
                 return None, None
-            self.log.info("Provisioned user record for %s", hub_username)
+            self.log.info(
+                "Resolved/provisioned user record id='%s' (hub_username='%s', lms_user_id='%s')",
+                user.id,
+                user.hub_username,
+                user.lms_user_id,
+            )
 
         self._attach_user_observability(raw_user, user)
         self._resolved_user_pair = (raw_user, user)

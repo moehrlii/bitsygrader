@@ -16,7 +16,7 @@ class WhoAmIHandler(BaseHandler):
         user_info = {
             "first_name": user.first_name or "",
             "last_name": user.last_name or "",
-            "username": user.lms_user_id or user.id,
+            "username": user.hub_username or user.lms_user_id or user.id,
             "is_admin": getattr(user, "is_admin", False),
         }
 

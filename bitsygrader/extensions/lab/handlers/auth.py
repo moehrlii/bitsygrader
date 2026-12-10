@@ -2,7 +2,7 @@ from tornado import web
 from tornado.web import HTTPError
 
 from bitsygrader.extensions.lab.handlers.base import LabBaseHandler
-from bitsygrader.extensions.lab.schemas.base import LabAPIResponse
+from bitsygrader.extensions.lab.schemas.base import LabAPIResponse, extract_upstream_error
 
 
 class LabWhoAmIHandler(LabBaseHandler):
@@ -22,4 +22,5 @@ class LabWhoAmIHandler(LabBaseHandler):
         except HTTPError:
             raise
         except Exception as e:
-            raise HTTPError(status_code=500, log_message=f"Failed to request user info: {e}")
+            msg, code = extract_upstream_error(e, "Failed to request user info")
+            raise HTTPError(status_code=code, log_message=msg)

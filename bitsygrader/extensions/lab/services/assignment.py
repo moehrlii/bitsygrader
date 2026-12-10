@@ -50,7 +50,7 @@ class LabAssignmentService:
             )
             resp = LabAPIResponse.model_validate(response)
         except Exception as e:
-            return LabAPIResponse.error_response(f"Failed to list assignments: {e}")
+            return LabAPIResponse.from_exception(e, "Failed to list assignments")
 
         if not resp.success or not resp.data:
             return resp
@@ -122,7 +122,7 @@ class LabAssignmentService:
 
         except Exception as e:
             logging.exception("Error fetching assignment: %s", e)
-            return LabAPIResponse.error_response(f"Failed to fetch assignment: {str(e)}")
+            return LabAPIResponse.from_exception(e, "Failed to fetch assignment")
         finally:
             await asyncio.to_thread(tmp_archive.unlink, True)
 
@@ -170,9 +170,9 @@ class LabAssignmentService:
             )
             return LabAPIResponse.model_validate(payload)
         except ArchiveSecurityError as e:
-            return LabAPIResponse.error_response(f"Unsafe file path: {e}")
+            return LabAPIResponse.error_response(f"Unsafe file path: {e}", status_code=400)
         except Exception as e:
-            return LabAPIResponse.error_response(f"Create failed: {e}")
+            return LabAPIResponse.from_exception(e, "Create failed")
 
     async def delete_assignment(self, course_id: str, assignment_id: str) -> LabAPIResponse:
         try:
@@ -183,7 +183,7 @@ class LabAssignmentService:
             )
             return LabAPIResponse.model_validate(response)
         except Exception as e:
-            return LabAPIResponse.error_response(f"Failed to delete assignment: {e}")
+            return LabAPIResponse.from_exception(e, "Failed to delete assignment")
 
     def _generate_assignment_sync(self, req: LabAssignmentGenerateRequest) -> dict:
         tmp_root = self.workspace_root / "tmp"

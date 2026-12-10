@@ -14,7 +14,7 @@ class LabCourseListHandler(LabBaseHandler):
             resp = await self.course_service.list_courses()
             if not resp.success:
                 error_msg = resp.error or "Failed to list courses"
-                raise HTTPError(status_code=500, log_message=error_msg)
+                raise HTTPError(status_code=resp.status_code or 500, log_message=error_msg)
 
             self.set_header("Content-Type", "application/json")
             self.set_status(200)
@@ -39,7 +39,7 @@ class LabCourseCreateHandler(LabBaseHandler):
             course = await self.course_service.create_course(req_model)
             if not course.success:
                 error_msg = course.error or "Failed to create course"
-                raise HTTPError(status_code=500, log_message=error_msg)
+                raise HTTPError(status_code=course.status_code or 500, log_message=error_msg)
 
             self.set_header("Content-Type", "application/json")
             self.set_status(201)
@@ -58,7 +58,7 @@ class LabCourseDeleteHandler(LabBaseHandler):
             resp = await self.course_service.delete_course(course_id)
             if not resp.success:
                 error_msg = resp.error or "Failed to delete course"
-                raise HTTPError(status_code=500, log_message=error_msg)
+                raise HTTPError(status_code=resp.status_code or 500, log_message=error_msg)
 
             self.set_header("Content-Type", "application/json")
             self.set_status(200)
@@ -83,7 +83,7 @@ class LabCourseUpdateHandler(LabBaseHandler):
             course = await self.course_service.update_course(course_id, req_model)
             if not course.success:
                 error_msg = course.error or "Failed to update course"
-                raise HTTPError(status_code=500, log_message=error_msg)
+                raise HTTPError(status_code=course.status_code or 500, log_message=error_msg)
 
             self.set_header("Content-Type", "application/json")
             self.set_status(200)

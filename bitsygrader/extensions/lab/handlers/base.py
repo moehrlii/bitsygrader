@@ -27,6 +27,15 @@ class LabBaseHandler(JupyterHandler):
         root_dir = getattr(cm, "root_dir", None) if cm is not None else None
         if root_dir:
             return Path(root_dir).expanduser().resolve()
+
+        configured_root = self.settings.get("bitsygrader_workspace_root")
+        if configured_root:
+            return Path(configured_root).expanduser().resolve()
+
+        server_root = self.settings.get("server_root_dir")
+        if server_root:
+            return Path(server_root).expanduser().resolve()
+
         return Path(os.getcwd()).resolve()
 
     @property
