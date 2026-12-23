@@ -30,6 +30,6 @@ hub:
 singleuser:
   image:
     name: place.holder/bitsygrader-singleuser
-    tag: "0.0.5"
+    tag: "0.0.6"
   extraEnv:
     BITSYGRADER_SERVICE_URL: http://bitsygrader:10101/services/bitsygrader
