@@ -47,6 +47,7 @@ FROM ${SINGLEUSER_BASE_IMAGE} AS singleuser
 
 COPY --from=build /dist/ /tmp/dist/
 # Constrain pip to the packages of the base image
+RUN pip list --format=freeze > /tmp/constraints.txt \
     && pip install --no-cache-dir --constraint /tmp/constraints.txt /tmp/dist/*.whl \
     && rm /tmp/constraints.txt
 
