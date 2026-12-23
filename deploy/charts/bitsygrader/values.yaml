@@ -1,6 +1,6 @@
 image:
-  # TOOD: Publish image, placeholder fn
-  repository: ""
+  repository: ghcr.io/moehrlii/bitsygrader
+  # Defaults to the appVersion of the chart
   tag: ""
   pullPolicy: IfNotPresent
   pullSecrets: []

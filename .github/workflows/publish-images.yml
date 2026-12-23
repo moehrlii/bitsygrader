@@ -1,0 +1,78 @@
+name: Publish images to GHCR
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag
+        required: true
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  IMAGE: ghcr.io/${{ github.repository }}
+  SOURCE: ${{ github.server_url }}/${{ github.repository }}
+
+jobs:
+  build-and-publish:
+    name: Build and publish images
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: Check versions
+        run: |
+          VERSION="${TAG#v}"
+          grep -Fx "version = \"$VERSION\"" pyproject.toml
+          grep -Fx "appVersion: \"$VERSION\"" deploy/charts/bitsygrader/Chart.yaml
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Build images
+        run: |
+          build() {
+            docker build --target "$1" --tag "$2:$VERSION" \
+              --label "org.opencontainers.image.title=${2##*/}" \
+              --label "org.opencontainers.image.description=$3" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+              --label "org.opencontainers.image.source=$SOURCE" \
+              --label "org.opencontainers.image.url=$SOURCE" \
+              --label "org.opencontainers.image.licenses=BSD-3-Clause" .
+          }
+          build service "$IMAGE" "BitsyGrader JupyterHub service"
+          build singleuser "$IMAGE-singleuser" "JupyterLab with the BitsyGrader extension"
+
+      - name: Test service image
+        run: |
+          docker run --detach --name service --read-only --tmpfs /tmp --publish 10101:10101 \
+            --env BITSYGRADER_DATABASE_URI=sqlite:////tmp/bitsygrader.db \
+            --env BITSYGRADER_STORAGE_PATH=/tmp/assets "$IMAGE:$VERSION"
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors \
+            http://localhost:10101/health/ready || { docker logs service; exit 1; }
+
+      - name: Test singleuser image
+        run: |
+          docker run --rm "$IMAGE-singleuser:$VERSION" jupyter labextension list 2>&1 | tee extensions.txt
+          grep "@bytechallenge/bitsygrader v$VERSION .*OK" extensions.txt
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push images
+        run: |
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE-singleuser:$VERSION"
