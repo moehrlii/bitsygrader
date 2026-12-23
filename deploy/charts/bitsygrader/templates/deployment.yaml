@@ -1,0 +1,177 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bitsygrader.fullname" . }}
+  labels:
+    {{- include "bitsygrader.labels" . | nindent 4 }}
+spec:
+  # The PV can only be used by one pod at a time
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "bitsygrader.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bitsygrader.labels" . | nindent 8 }}
+        # Required by the NetworkPolicy of the Hub
+        hub.jupyter.org/network-access-hub: "true"
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/database: {{ .Values.database.uri | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bitsygrader
+          image: "{{ required "image.repository is required, see the values.yaml of the chart" .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: JUPYTERHUB_API_URL
+              value: {{ printf "%s%s/hub/api" (trimSuffix "/" .Values.hub.url) (include "bitsygrader.hubPrefix" .) | quote }}
+            - name: JUPYTERHUB_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hub.tokenSecret.name }}
+                  key: {{ .Values.hub.tokenSecret.key | default (printf "hub.services.%s.apiToken" .Values.hub.serviceName) }}
+            - name: JUPYTERHUB_SERVICE_NAME
+              value: {{ .Values.hub.serviceName | quote }}
+            - name: JUPYTERHUB_SERVICE_PREFIX
+              value: {{ include "bitsygrader.servicePrefix" . | quote }}
+            - name: BITSYGRADER_DATABASE_URI
+              {{- if .Values.database.existingSecret.name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret.name }}
+                  key: {{ .Values.database.existingSecret.key }}
+              {{- else if .Values.database.uri }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bitsygrader.fullname" . }}
+                  key: database-uri
+              {{- else }}
+              value: sqlite:////var/lib/bitsygrader/bitsygrader.db
+              {{- end }}
+            {{- with .Values.autograde }}
+            {{- if .enabled }}
+            - name: BITSYGRADER_AUTOGRADE_ENABLED
+              value: "true"
+            - name: BITSYGRADER_AUTOGRADE_EXECUTOR
+              value: {{ required "autograde.executor is required if autograding is enabled" .executor | quote }}
+            - name: BITSYGRADER_AUTOGRADE_WORKERS
+              value: {{ .workers | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.lti }}
+            {{- if .enabled }}
+            - name: BITSYGRADER_LTI_ENABLED
+              value: "true"
+            - name: BITSYGRADER_LTI_PLATFORM
+              value: {{ .platform | quote }}
+            - name: BITSYGRADER_LTI_LMS_URL
+              value: {{ required "lti.lmsUrl is required if LTI is enabled" .lmsUrl | quote }}
+            - name: BITSYGRADER_LTI_CLIENT_ID
+              value: {{ required "lti.clientId is required if LTI is enabled" .clientId | quote }}
+            - name: BITSYGRADER_LTI_TOKEN_URL
+              value: {{ required "lti.tokenUrl is required if LTI is enabled" .tokenUrl | quote }}
+            - name: BITSYGRADER_LTI_URL
+              value: {{ required "lti.url is required if LTI is enabled" .url | quote }}
+            - name: BITSYGRADER_LTI_NRPS_URL
+              value: {{ .nrpsUrl | quote }}
+            - name: BITSYGRADER_LTI_USER_ID_CLAIM
+              value: {{ .userIdClaim | quote }}
+            - name: BITSYGRADER_LTI_KEY_PATH
+              value: /etc/bitsygrader/lti/private.pem
+            - name: BITSYGRADER_LTI_SYNC_ENABLED
+              value: {{ .sync.enabled | quote }}
+            - name: BITSYGRADER_LTI_SYNC_INTERVAL
+              value: {{ .sync.interval | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 10101
+          # Database migrations before the service starts to listen
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 2
+            failureThreshold: 150
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/bitsygrader
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.lti.enabled }}
+            - name: lti-key
+              mountPath: /etc/bitsygrader/lti
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default (include "bitsygrader.fullname" .) }}
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.lti.enabled }}
+        - name: lti-key
+          secret:
+            secretName: {{ required "lti.privateKeySecret.name is required if LTI is enabled" .Values.lti.privateKeySecret.name }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.lti.privateKeySecret.key }}
+                path: private.pem
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

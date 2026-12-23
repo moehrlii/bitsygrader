@@ -1,0 +1,35 @@
+# Merge these settings into the values of your Z2JH release
+
+hub:
+  config:
+    Authenticator:
+      # Contains the LTI ctx, which course members sync needs to match users
+      enable_auth_state: true
+
+  services:
+    bitsygrader: {}
+
+  loadRoles:
+    user:
+      scopes:
+        - self
+        - access:services!service=bitsygrader
+    server:
+      scopes:
+        - users:activity!user
+        - access:servers!server
+        - access:services!service=bitsygrader
+    bitsygrader:
+      description: Look up users and their LTI user IDs
+      scopes:
+        - read:users
+        - admin:auth_state
+      services:
+        - bitsygrader
+
+singleuser:
+  image:
+    name: place.holder/bitsygrader-singleuser
+    tag: "0.0.5"
+  extraEnv:
+    BITSYGRADER_SERVICE_URL: http://bitsygrader:10101/services/bitsygrader

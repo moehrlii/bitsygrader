@@ -1,0 +1,69 @@
+image:
+  # TOOD: Publish image, placeholder fn
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+hub:
+  baseUrl: /
+  serviceName: bitsygrader
+  url: http://hub:8081
+  tokenSecret:
+    name: hub
+    key: ""
+
+database:
+  # postgresql://user:password@host/bitsygrader, or empty for SQLite on the PV
+  uri: ""
+  existingSecret:
+    name: ""
+    key: uri
+
+# Assets and the SQLite databas
+persistence:
+  existingClaim: ""
+  size: 10Gi
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+
+autograde:
+  enabled: false
+  executor: ""
+  workers: 2
+
+lti:
+  enabled: false
+  platform: moodle
+  lmsUrl: ""
+  clientId: ""
+  tokenUrl: ""
+  url: ""
+  nrpsUrl: ""
+  userIdClaim: ""
+  privateKeySecret:
+    name: ""
+    key: private.pem
+  sync:
+    enabled: true
+    interval: 5m
+
+extraEnv: []
+
+service:
+  port: 10101
+
+networkPolicy:
+  enabled: true
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

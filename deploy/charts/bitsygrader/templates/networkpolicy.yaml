@@ -1,0 +1,43 @@
+{{- if .Values.networkPolicy.enabled }}
+# user servers --> service
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "bitsygrader.fullname" . }}
+  labels:
+    {{- include "bitsygrader.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "bitsygrader.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: singleuser-server
+      ports:
+        - port: http
+---
+# Adds to the egress rules that Z2JH sets for user servers
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "bitsygrader.fullname" . }}-user-servers
+  labels:
+    {{- include "bitsygrader.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: singleuser-server
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "bitsygrader.selectorLabels" . | nindent 14 }}
+      ports:
+        - port: http
+{{- end }}
