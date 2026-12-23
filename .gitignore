@@ -105,7 +105,5 @@ testenv/
 # MkDocs build output
 site/
 
-# Docker secrets
+# Secrets
 .env
-docker/keys/*.pem
-docker/lti-config/

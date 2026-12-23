@@ -1,97 +1,79 @@
-FROM node:20-slim AS frontend-builder
+#   docker build -t bitsygrader .                                Hub service (default target)
+#   docker build -t bitsygrader-singleuser --target singleuser . User server with the JupyterLab extension
 
-WORKDIR /app
+ARG SINGLEUSER_BASE_IMAGE=quay.io/jupyter/base-notebook:hub-5.5.1
 
-RUN corepack enable && corepack prepare yarn@stable --activate
+FROM node:22-slim AS node
 
-COPY package.json tsconfig.json ./
-COPY src/ ./src/
-COPY style/ ./style/
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
-RUN yarn install --frozen-lockfile || yarn install
-RUN yarn build:lib
 
-COPY bitsygrader/extensions/ ./bitsygrader/extensions/
+# Python environment from
+FROM python:3.12-slim AS build
 
-# Build
-FROM python:3.11-slim AS python-builder
+COPY --from=uv /uv /usr/local/bin/uv
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
-WORKDIR /app
+ENV UV_PROJECT_ENVIRONMENT=/opt/bitsygrader \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    PATH=/opt/bitsygrader/bin:$PATH
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    curl \
-    git \
-    nodejs \
-    npm \
-    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
 
-RUN corepack enable && corepack prepare yarn@3.5.0 --activate
+COPY pyproject.toml uv.lock ./
+COPY executors/systemd/pyproject.toml executors/systemd/
+RUN uv sync --locked --no-cache --no-dev --no-install-workspace \
+        --extra postgres --extra sentry --extra opentelemetry
 
-COPY pyproject.toml setup.py requirements.txt ./
-COPY bitsygrader/ ./bitsygrader/
-COPY etc/ ./etc/
-COPY src/ ./src/
-COPY style/ ./style/
-COPY package.json tsconfig.json .yarnrc.yml ./
-COPY .yarn/ ./.yarn/
+COPY package.json yarn.lock .yarnrc.yml ./
+RUN jlpm install --immutable
 
-RUN pip install --no-cache-dir --upgrade pip wheel setuptools hatchling hatch-jupyter-builder
+COPY tsconfig.json ./
+COPY src/ src/
+COPY style/ style/
+RUN jlpm build:prod
 
-RUN yarn install --immutable || yarn install
-RUN yarn build:lib
+COPY README.md LICENSE ./
+COPY etc/ etc/
+COPY bitsygrader/ bitsygrader/
+RUN uv build --no-cache --wheel --out-dir /dist \
+    && uv pip install --no-cache --no-deps --python /opt/bitsygrader /dist/*.whl
 
-RUN pip install --no-cache-dir jupyterlab>=4.2.0
 
-RUN jupyter labextension build . --development False
+# JupyterLab image for user servers
+FROM ${SINGLEUSER_BASE_IMAGE} AS singleuser
 
-RUN pip install build && python -m build --wheel
+COPY --from=build /dist/ /tmp/dist/
+# Constrain pip to the packages of the base image
+    && pip install --no-cache-dir --constraint /tmp/constraints.txt /tmp/dist/*.whl \
+    && rm /tmp/constraints.txt
 
-FROM python:3.11-slim AS runtime
 
-LABEL maintainer="Kamuyin"
-LABEL description="BitsyGrader - JupyterHub assignment grading service"
-LABEL version="0.0.1"
+# Hub service
+FROM python:3.12-slim AS service
 
-ENV PYTHONUNBUFFERED=1 \
+COPY --from=build /opt/bitsygrader /opt/bitsygrader
+COPY docker/bitsygrader_config.py /etc/bitsygrader/bitsygrader_config.py
+RUN install -d -o 10001 -g 10001 /var/lib/bitsygrader
+
+ENV PATH=/opt/bitsygrader/bin:$PATH \
+    PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    HOME=/tmp \
+    JUPYTERHUB_SERVICE_NAME=bitsygrader \
+    JUPYTERHUB_SERVICE_PREFIX=/services/bitsygrader/
 
-WORKDIR /app
+WORKDIR /var/lib/bitsygrader
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    libpq5 \
-    && rm -rf /var/lib/apt/lists/* \
-    && apt-get clean
+# Numeric, because runAsNonRoot can't verify user names
+USER 10001:10001
 
-RUN groupadd -r bitsygrader && useradd -r -g bitsygrader bitsygrader
+EXPOSE 10101
 
-# Copy the built wheel from builder
-COPY --from=python-builder /app/dist/*.whl /tmp/
+# The service shuts down cleanly on SIGINT, but ignores SIGTERM when it runs as PID 1
+STOPSIGNAL SIGINT
 
-# Install the wheel and dependencies
-RUN pip install --no-cache-dir /tmp/*.whl \
-    && pip install --no-cache-dir psycopg2-binary \
-    && rm -rf /tmp/*.whl
-
-# Create necessary directories
-RUN mkdir -p /app/data /app/assets /app/config \
-    && chown -R bitsygrader:bitsygrader /app
-
-# Copy configuration example
-COPY example/bitsygrader_config.py /app/config/bitsygrader_config.py.example
-
-# Switch to non-root user
-USER bitsygrader
-
-# Expose the default port
-EXPOSE 12345
-
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD curl -f http://localhost:12345/auth/whoami || exit 1
-
-# Default command
-CMD ["bitsygrader", "serve", "--config=/app/config/bitsygrader_config.py"]
+ENTRYPOINT ["bitsygrader"]
+CMD ["serve", "--config=/etc/bitsygrader/bitsygrader_config.py", "--host=0.0.0.0", "--port=10101"]
