@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import os
 import stat
 import tarfile
 import time
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..utils.threads import run_in_thread
 from .base import StorageBackend, StorageObjectNotFoundError
 
 """Raised when an archive contains unsafe paths or unsupported member types."""
@@ -189,7 +189,8 @@ async def stream_assignment_bundle_tar_gz(
         yield tail
 
 
-def _extract_assignment_bundle_sync(
+@run_in_thread
+def extract_assignment_bundle(
     archive_path: Path,
     dest_dir: Path,
     *,
@@ -257,19 +258,3 @@ def _extract_assignment_bundle_sync(
                     pass
 
     return metadata
-
-
-async def extract_assignment_bundle(
-    archive_path: Path,
-    dest_dir: Path,
-    *,
-    read_only: bool = False,
-    skip_existing: bool = False,
-) -> dict[str, Any]:
-    return await asyncio.to_thread(
-        _extract_assignment_bundle_sync,
-        archive_path,
-        dest_dir,
-        read_only=read_only,
-        skip_existing=skip_existing,
-    )

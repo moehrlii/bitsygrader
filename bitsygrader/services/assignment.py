@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import logging
 from typing import Optional
-
 from urllib.parse import unquote
 
 import nbformat
@@ -14,7 +12,7 @@ from tornado.httputil import HTTPFile
 from bitsygrader.repositories.submission import SubmissionRepository
 
 from ..core.auth.decorators import permission_manager
-from ..core.database.connection import DatabaseManager
+from ..core.database.connection import DatabaseManager, run_in_db_thread
 from ..core.exceptions import DatabaseError
 from ..core.models import AssignmentAsset
 from ..core.models.base import new_uuid
@@ -25,6 +23,7 @@ from ..core.models.user import User
 from ..core.storage import StorageBackend, create_storage_backend, normalize_archive_relpath
 from ..core.utils import utc_now
 from ..core.utils.lti import LTIClient
+from ..core.utils.threads import run_in_thread
 from ..preprocessors.factory import ProcessorFactory
 from ..repositories.asset import AssignmentAssetRepository
 from ..repositories.assignment import AssignmentRepository
@@ -51,15 +50,12 @@ class AssignmentService:
         self.asset_repo = asset_repo
         self.db_mgr = db_mgr
         self.lti_client = lti_client
-        self.storage = storage or (
-            create_storage_backend(db_mgr.config)
-            if db_mgr.config is not None
-            else None
-        )
+        self.storage = storage or create_storage_backend(db_mgr.config)
         self.log = logging.getLogger(__name__)
 
     @staticmethod
-    def _parse_and_deconstruct_notebooks_sync(
+    @run_in_thread
+    def _deconstruct_notebooks(
         assignment_id: str,
         notebooks: list[HTTPFile],
     ) -> tuple[list[Notebook], list[Cell]]:
@@ -166,26 +162,18 @@ class AssignmentService:
 
         return notebook_models, cell_models
 
-    def _check_assignment_create_preconditions_sync(
-        self,
-        course_id: str,
-        name: str,
-    ) -> Course:
+    @run_in_db_thread
+    def _get_course_for_new_assignment(self, course_id: str, name: str) -> Course:
         with self.db_mgr.get_session() as sess:
             course = sess.get(Course, course_id)
-            if not course:
-                raise ValueError(f"Course with id '{course_id}' not found.")
-            existing = (
-                sess.query(AssignmentModel)
-                .filter_by(course_id=course_id, name=name)
-                .first()
-            )
-            if existing:
-                raise ValueError(f"Assignment with label '{name}' already exists.")
-            sess.expunge(course)
-            return course
+        if not course:
+            raise ValueError(f"Course with id '{course_id}' not found.")
+        if self.repo.get_by_course_and_name(course_id, name):
+            raise ValueError(f"Assignment with label '{name}' already exists.")
+        return course
 
-    def _persist_assignment_graph_sync(
+    @run_in_db_thread
+    def _save_assignment(
         self,
         assignment: AssignmentModel,
         notebook_models: list[Notebook],
@@ -199,7 +187,6 @@ class AssignmentService:
             sess.add_all(asset_models)
             sess.flush()
             sess.refresh(assignment)
-            sess.expunge(assignment)
             return assignment
 
     async def create_assignment(
@@ -209,11 +196,7 @@ class AssignmentService:
         notebooks: list[HTTPFile],
         assets: Optional[list[HTTPFile]] = None,
     ) -> AssignmentModel:
-        course = await self.db_mgr.run_async(
-            self._check_assignment_create_preconditions_sync,
-            course_id,
-            req_model.name,
-        )
+        course = await self._get_course_for_new_assignment(course_id, req_model.name)
 
         now = utc_now()
         assignment = AssignmentModel(
@@ -229,32 +212,27 @@ class AssignmentService:
             created_at=now,
         )
 
-        notebook_models, cell_models = await asyncio.to_thread(
-            self._parse_and_deconstruct_notebooks_sync,
-            assignment.id,
-            notebooks,
-        )
+        notebook_models, cell_models = await self._deconstruct_notebooks(assignment.id, notebooks)
 
         asset_models: list[AssignmentAsset] = []
         uploaded_keys: list[str] = []
 
         try:
-            if assets and self.storage is not None:
-                for asset in assets:
-                    clean_asset_path = normalize_archive_relpath(unquote(asset.filename))
-                    file_uuid = new_uuid()
-                    written = await self.storage.put_bytes(file_uuid, asset.body)
-                    uploaded_keys.append(file_uuid)
+            for asset in assets or []:
+                clean_asset_path = normalize_archive_relpath(unquote(asset.filename))
+                file_uuid = new_uuid()
+                written = await self.storage.put_bytes(file_uuid, asset.body)
+                uploaded_keys.append(file_uuid)
 
-                    asset_models.append(
-                        AssignmentAsset(
-                            id=file_uuid,
-                            assignment_id=assignment.id,
-                            path=clean_asset_path,
-                            size=written,
-                            created_at=now,
-                        )
+                asset_models.append(
+                    AssignmentAsset(
+                        id=file_uuid,
+                        assignment_id=assignment.id,
+                        path=clean_asset_path,
+                        size=written,
+                        created_at=now,
                     )
+                )
 
             if req_model.lti_sync:
                 if self.lti_client is None:
@@ -273,15 +251,14 @@ class AssignmentService:
                 )
                 assignment.lti_id = lti_assignment.id
 
-            return await self.db_mgr.run_async(
-                self._persist_assignment_graph_sync,
+            return await self._save_assignment(
                 assignment,
                 notebook_models,
                 cell_models,
                 asset_models,
             )
         except Exception:
-            if uploaded_keys and self.storage is not None:
+            if uploaded_keys:
                 try:
                     await self.storage.delete_many(uploaded_keys)
                 except Exception as cleanup_err:
@@ -293,7 +270,8 @@ class AssignmentService:
             raise
 
     @staticmethod
-    def _reconstruct_notebooks_sync(
+    @run_in_thread
+    def _reconstruct_notebooks(
         assignment: AssignmentModel,
         solution: bool = False,
     ) -> list[tuple[str, nbformat.NotebookNode]]:
@@ -354,35 +332,18 @@ class AssignmentService:
         return notebooks
 
     async def fetch_assignment(self, assignment: AssignmentModel, solution: bool = False):
-        notebooks = await asyncio.to_thread(
-            self._reconstruct_notebooks_sync,
-            assignment,
-            solution,
-        )
-        if getattr(assignment, "assets", None) is not None:
-            assets = list(assignment.assets)
-        else:
-            assets = await self.db_mgr.run_async(
-                self.asset_repo.list_by_assignment,
-                assignment.id,
-            )
-        return notebooks, assets
+        notebooks = await self._reconstruct_notebooks(assignment, solution)
+        return notebooks, list(assignment.assets)
 
-    def _list_assignments_with_permissions_sync(
+    @run_in_db_thread
+    def list_assignments_with_permissions(
         self,
         course_id: str,
         user: User,
     ) -> tuple[list[AssignmentListItemSchema], dict]:
         assignments = self.repo.get_by_course(course_id)
         visible_assignments: list[AssignmentModel] = []
-        enrollment = next(
-            (
-                e
-                for e in user.enrollments
-                if e.course_id == course_id and getattr(e, "active", True)
-            ),
-            None,
-        )
+        enrollment = user.get_active_enrollment(course_id)
 
         for assignment in assignments:
             ctx = {
@@ -394,11 +355,7 @@ class AssignmentService:
                 visible_assignments.append(assignment)
 
         ids = [a.id for a in visible_assignments]
-        subs = (
-            self.sub_repo.list_for_user_and_assignments(user.id, ids)
-            if ids
-            else []
-        )
+        subs = self.sub_repo.list_for_user_and_assignments(user.id, ids)
         sub_map = {s.assignment_id: s for s in subs}
 
         items: list[AssignmentListItemSchema] = []
@@ -418,7 +375,7 @@ class AssignmentService:
                 AssignmentSubmissionSchema(
                     id=s.id,
                     submitted_at=s.submitted_at,
-                    status=s.status.value if hasattr(s.status, "value") else str(s.status),
+                    status=s.status.value,
                     is_late=s.is_late,
                     total_score=s.total_score,
                     auto_score=s.auto_score,
@@ -454,22 +411,13 @@ class AssignmentService:
 
         return items, permissions
 
-    async def list_assignments_with_permissions(
-        self,
-        course_id: str,
-        user: User,
-    ) -> tuple[list[AssignmentListItemSchema], dict]:
-        return await self.db_mgr.run_async(
-            self._list_assignments_with_permissions_sync,
-            course_id,
-            user,
-        )
-
-    def _delete_assignment_and_collect_assets_sync(
+    @run_in_db_thread
+    def _delete_records(
         self,
         assignment_id: str,
         course_id: str,
     ) -> tuple[list[str], Optional[str], Optional[str]]:
+        """Delete the assignment and return its asset keys and the LTI IDs of course and assignment."""
         with self.db_mgr.get_session() as session:
             existing = session.get(AssignmentModel, assignment_id)
             if not existing or existing.course_id != course_id:
@@ -487,13 +435,12 @@ class AssignmentService:
             return asset_keys, course_lti_id, assignment_lti_id
 
     async def delete_assignment(self, assignment_id: str, course_id: str) -> None:
-        asset_keys, course_lti_id, assignment_lti_id = await self.db_mgr.run_async(
-            self._delete_assignment_and_collect_assets_sync,
+        asset_keys, course_lti_id, assignment_lti_id = await self._delete_records(
             assignment_id,
             course_id,
         )
 
-        if asset_keys and self.storage is not None:
+        if asset_keys:
             try:
                 await self.storage.delete_many(asset_keys)
             except Exception as e:

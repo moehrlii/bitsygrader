@@ -30,6 +30,9 @@ class User(Base):
             return f"{self.first_name} {self.last_name}"
         return self.first_name or self.last_name or self.id
 
+    def get_active_enrollment(self, course_id: str):
+        return next((e for e in self.enrollments if e.course_id == course_id and e.active), None)
+
     def __repr__(self):
         return f"User(id='{self.id}', name='{self.full_name}')"
 

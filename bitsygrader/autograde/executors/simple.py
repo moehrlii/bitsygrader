@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import tempfile
 import threading
 import traceback
 from collections.abc import Iterable, Sequence
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 
@@ -20,8 +19,20 @@ from bitsygrader.autograde.executors.base import (
     stage_assets_to_directory,
 )
 from bitsygrader.core.storage import StorageBackend
+from bitsygrader.core.utils.threads import run_in_thread
 
 _CHDIR_LOCK = threading.Lock()
+
+
+@contextmanager
+def _working_directory(path: Path):
+    with _CHDIR_LOCK:
+        previous = os.getcwd()
+        os.chdir(path)
+        try:
+            yield
+        finally:
+            os.chdir(previous)
 
 
 # ! Only for demonstration/development purposes; must not be used in production due to security risks!!!
@@ -32,22 +43,14 @@ class SimpleExecutor(BaseExecutor, Configurable):
         self.log = logging.getLogger("SimpleExecutor")
         self.log.info("SimpleExecutor initialized")
 
-    def _exec_cell_sync(self, cell_source: str, env: dict, workdir: Path | None = None) -> dict:
+    @run_in_thread
+    def _exec_cell(self, cell_source: str, env: dict, workdir: Path | None = None) -> dict:
         buf = StringIO()
         try:
             self.log.info("Executing cell: %s...", cell_source[:30])
-            if workdir is not None:
-                with _CHDIR_LOCK:
-                    prev_cwd = os.getcwd()
-                    try:
-                        os.chdir(workdir)
-                        with redirect_stdout(buf), redirect_stderr(buf):
-                            exec(cell_source, env)
-                    finally:
-                        os.chdir(prev_cwd)
-            else:
-                with redirect_stdout(buf), redirect_stderr(buf):
-                    exec(cell_source, env)
+            cwd = _working_directory(workdir) if workdir is not None else nullcontext()
+            with cwd, redirect_stdout(buf), redirect_stderr(buf):
+                exec(cell_source, env)
 
             return {
                 "success": True,
@@ -63,7 +66,7 @@ class SimpleExecutor(BaseExecutor, Configurable):
 
     async def execute_cell(self, cell_source, globals_dict=None):
         env = globals_dict if globals_dict is not None else {}
-        return await asyncio.to_thread(self._exec_cell_sync, cell_source, env, None)
+        return await self._exec_cell(cell_source, env)
 
     async def execute_notebook(
         self,
@@ -90,7 +93,6 @@ class SimpleExecutor(BaseExecutor, Configurable):
                     continue
                 if allowed is not None and cid not in allowed:
                     continue
-                res = await asyncio.to_thread(self._exec_cell_sync, cell.source, env, work_path)
-                results[cid] = res
+                results[cid] = await self._exec_cell(cell.source, env, work_path)
 
             return results

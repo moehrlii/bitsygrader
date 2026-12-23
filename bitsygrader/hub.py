@@ -70,7 +70,7 @@ class BitsyGraderApplication(WebApplication):
         self.log = logging.getLogger(__name__)
         self.config = config
         self.db_mgr = DatabaseManager(db_uri, config)
-        if getattr(config.database, "auto_migrate", True):
+        if config.database.auto_migrate:
             self.db_mgr.create_tables()
 
         self.storage = storage or create_storage_backend(config)

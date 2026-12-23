@@ -2,7 +2,7 @@ from typing import Optional
 from sqlalchemy.exc import SQLAlchemyError
 from ..core.exceptions import DatabaseError
 from ..core.models import User, Enrollment
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import Session, joinedload
 from .base import BaseRepository
 from ..core.database.connection import DatabaseManager
 from ..core.models.enum import UserRole
@@ -24,6 +24,49 @@ class UserRepository(BaseRepository[User]):
                 return user
             except SQLAlchemyError as e:
                 raise DatabaseError(f"Failed to retrieve User with lms_user_id {lms_user_id}: {str(e)}") from e
+
+    def get_by_hub_username(self, hub_username: str) -> Optional[User]:
+        """Find the user behind a JupyterHub account, including records not linked to it yet."""
+        with self.db_manager.get_session() as session:
+            user = (
+                self._find(session, hub_username=hub_username)
+                or self._find(session, id=hub_username)
+                or self._find(session, lms_user_id=hub_username)
+            )
+            if user and not user.hub_username and user.id == hub_username:
+                user.hub_username = hub_username
+            return user
+
+    def link_or_create(
+        self,
+        hub_username: str,
+        lms_user_id: str,
+        first_name: str,
+        last_name: str,
+        email: str,
+    ) -> User:
+        """Link a JupyterHub account to its user record, creating the record if there is none."""
+        with self.db_manager.get_session() as session:
+            user = (
+                self._find(session, hub_username=hub_username)
+                or self._find(session, lms_user_id=lms_user_id)  # Synced from the LMS before first login
+                or self._find(session, id=hub_username)
+            )
+            if user is None:
+                user = User(id=hub_username, active=True, enrollments=[])
+                session.add(user)
+
+            # Only fill the gaps, the LMS sync keeps the profile up to date.
+            user.hub_username = user.hub_username or hub_username
+            user.lms_user_id = user.lms_user_id or lms_user_id
+            user.first_name = user.first_name or first_name
+            user.last_name = user.last_name or last_name
+            user.email = user.email or email
+            return user
+
+    @staticmethod
+    def _find(session: Session, **criteria) -> Optional[User]:
+        return session.query(User).options(joinedload(User.enrollments)).filter_by(**criteria).first()
 
 
 class EnrollmentRepository(BaseRepository[Enrollment]):

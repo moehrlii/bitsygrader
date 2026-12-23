@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-
 from urllib.parse import unquote
 
 import nbformat
@@ -9,6 +7,7 @@ import sqlalchemy
 from tornado.httputil import HTTPFile
 
 from bitsygrader.autograde.service import AutogradingService
+from bitsygrader.core.database.connection import run_in_db_thread
 from bitsygrader.core.models import (
     Assignment,
     CellSubmission,
@@ -21,16 +20,19 @@ from bitsygrader.core.models.enum import SubmissionStatus
 from bitsygrader.core.observability import capture_exception, set_span_attributes
 from bitsygrader.core.storage import normalize_archive_relpath
 from bitsygrader.core.utils import utc_now
+from bitsygrader.core.utils.threads import run_in_thread
 from bitsygrader.repositories.submission import SubmissionRepository
 
 
 class SubmissionService:
     def __init__(self, repo: SubmissionRepository, autograde_service: AutogradingService):
         self.repo = repo
+        self.db_mgr = repo.db_manager
         self.autograde_service = autograde_service
 
     @staticmethod
-    def _deconstruct_submitted_notebooks_sync(
+    @run_in_thread
+    def _deconstruct_notebooks(
         assignment: Assignment,
         submission_id: str,
         notebooks: list[HTTPFile],
@@ -94,21 +96,19 @@ class SubmissionService:
 
         return notebook_submissions, cell_submissions
 
-    def _persist_submission_and_archive_previous_sync(
+    @run_in_db_thread
+    def _save_submission(
         self,
-        user_id: str,
-        assignment_id: str,
         submission: Submission,
         notebook_submissions: list[NotebookSubmission],
         cell_submissions: list[CellSubmission],
     ) -> tuple[Submission, list[str]]:
-        archived_ids: list[str] = []
-        with self.repo.db_manager.get_session() as session:
+        with self.db_mgr.get_session() as session:
             existing_rows = (
                 session.query(Submission.id)
                 .filter(
-                    Submission.user_id == user_id,
-                    Submission.assignment_id == assignment_id,
+                    Submission.user_id == submission.user_id,
+                    Submission.assignment_id == submission.assignment_id,
                     Submission.status != SubmissionStatus.ARCHIVED,
                 )
                 .all()
@@ -141,12 +141,6 @@ class SubmissionService:
                 )
                 .one()
             )
-            _ = loaded_submission.total_score
-            _ = loaded_submission.auto_score
-            _ = loaded_submission.manual_score
-            _ = loaded_submission.needs_manual_grading
-            _ = loaded_submission.is_late
-            session.expunge_all()
             return loaded_submission, archived_ids
 
     async def submit_assignment(
@@ -173,18 +167,16 @@ class SubmissionService:
         )
         set_span_attributes({"submission.id": submission.id})
 
-        notebook_submissions, cell_submissions = await asyncio.to_thread(
-            self._deconstruct_submitted_notebooks_sync,
+        # TODO: Asset submission? Additional field in the `assignment_assets` table as indicator whether that asset should be submitted as well?
+
+        notebook_submissions, cell_submissions = await self._deconstruct_notebooks(
             assignment,
             submission.id,
             notebooks,
         )
 
         try:
-            loaded_submission, archived_ids = await self.repo.db_manager.run_async(
-                self._persist_submission_and_archive_previous_sync,
-                user.id,
-                assignment.id,
+            loaded_submission, archived_ids = await self._save_submission(
                 submission,
                 notebook_submissions,
                 cell_submissions,
@@ -203,13 +195,13 @@ class SubmissionService:
             )
             raise ValueError(f"Failed to submit assignment: {e}") from e
 
-        if archived_ids and self.autograde_service is not None:
+        if archived_ids:
             try:
                 await self.autograde_service.queue.cancel_for_submissions(archived_ids)
             except Exception:
                 pass
 
-        if self.autograde_service is not None and self.autograde_service.enabled:
+        if self.autograde_service.enabled:
             try:
                 job_id = await self.autograde_service.submit_for_grading(
                     assignment,

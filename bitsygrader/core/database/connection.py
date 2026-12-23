@@ -5,7 +5,7 @@ import functools
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Dict, Iterator, Optional, TypeVar
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session, scoped_session, sessionmaker
@@ -16,6 +16,15 @@ from bitsygrader.config.config import BitsyGraderConfig
 from ..exceptions import DatabaseError
 
 T = TypeVar("T")
+
+
+def run_in_db_thread(method: Callable[..., T]) -> Callable[..., Awaitable[T]]:
+
+    @functools.wraps(method)
+    async def wrapper(self, *args: Any, **kwargs: Any) -> T:
+        return await self.db_mgr.run_async(method, self, *args, **kwargs)
+
+    return wrapper
 
 
 class DatabaseManager:
@@ -165,15 +174,15 @@ class DatabaseManager:
         bound = functools.partial(func, *args, **kwargs)
         return await loop.run_in_executor(executor, bound)
 
-    def ping_sync(self) -> bool:
-        if not self.engine:
-            self._init_engine()
-        with self.engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        return True
+    async def ping(self) -> None:
 
-    async def ping(self) -> bool:
-        return await self.run_async(self.ping_sync)
+        def select_one() -> None:
+            if not self.engine:
+                self._init_engine()
+            with self.engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+
+        await self.run_async(select_one)
 
     def close(self) -> None:
         if self._executor is not None:

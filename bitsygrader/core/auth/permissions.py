@@ -1,6 +1,7 @@
 from sqlalchemy.orm import Session
 
 from ..models import Submission, User
+from ..models.enum import SubmissionStatus
 
 
 class PermissionManager:
@@ -11,10 +12,7 @@ class PermissionManager:
         if hasattr(user, "is_admin") and user.is_admin:
             return "ADMIN"
 
-        enrollment = next(
-            (e for e in user.enrollments if e.course_id == course_id and getattr(e, "active", True)),
-            None,
-        )
+        enrollment = user.get_active_enrollment(course_id)
         return enrollment.role.name if enrollment else None
 
     def check(self, user: User, action: str, context: dict) -> bool:
@@ -38,8 +36,6 @@ class PermissionManager:
 
             db_sess = context.get("db_session")
             if db_sess and "submission" not in context:
-                from ..models.enum import SubmissionStatus
-
                 existing = (
                     db_sess.query(Submission)
                     .filter(
@@ -53,17 +49,7 @@ class PermissionManager:
 
             course = context.get("course") or assignment.course
             context.setdefault("course", course)
-            context.setdefault(
-                "enrollment",
-                next(
-                    (
-                        e
-                        for e in user.enrollments
-                        if e.course_id == course.label and getattr(e, "active", True)
-                    ),
-                    None,
-                ),
-            )
+            context.setdefault("enrollment", user.get_active_enrollment(course.label))
             role = self.get_user_role_for_course(user, course.label)
 
         else:
@@ -91,9 +77,7 @@ class PermissionManager:
     ) -> dict:
         perms: dict = {"global": [], "scoped": {}}
         resources = resources or {}
-        user_enrollments = {
-            e.course_id: e for e in user.enrollments if getattr(e, "active", True)
-        }
+        user_enrollments = {e.course_id: e for e in user.enrollments if e.active}
 
         for action, policy in self.policies.items():
             scope = policy.get("scope", "global")

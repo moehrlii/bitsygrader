@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import os
 from pathlib import Path
 
 from bitsygrader.core.storage import sanitize_relative_path
 from bitsygrader.core.utils.hub import HubApiClient
+from bitsygrader.core.utils.threads import run_in_thread
 from bitsygrader.extensions.lab.schemas.base import LabAPIResponse
 
 
@@ -18,10 +18,9 @@ class LabSubmissionService:
             else Path(os.getcwd()).resolve()
         )
 
-    def _collect_submission_notebooks_sync(
-        self,
-        base_dir: Path,
-    ) -> list[tuple[str, str, Path, str]]:
+    @staticmethod
+    @run_in_thread
+    def _collect_notebooks(base_dir: Path) -> list[tuple[str, str, Path, str]]:
         if not base_dir.is_dir():
             raise FileNotFoundError(f"Assignment directory does not exist: {base_dir}")
 
@@ -52,10 +51,7 @@ class LabSubmissionService:
                 self.workspace_root,
                 Path("courses") / course_id / assignment_id,
             )
-            file_fields = await asyncio.to_thread(
-                self._collect_submission_notebooks_sync,
-                base_dir,
-            )
+            file_fields = await self._collect_notebooks(base_dir)
             if not file_fields:
                 return LabAPIResponse.error_response("No notebook files found in assignment directory.")
 

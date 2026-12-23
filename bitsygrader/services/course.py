@@ -4,12 +4,12 @@ import logging
 from typing import List, Optional
 
 from ..core.auth.decorators import permission_manager
-from ..core.database.connection import DatabaseManager
+from ..core.database.connection import DatabaseManager, run_in_db_thread
 from ..core.exceptions.database import DatabaseError
 from ..core.models import Assignment, AssignmentAsset
 from ..core.models.course import Course as CourseModel
 from ..core.models.enum import UserRole
-from ..core.storage import StorageBackend
+from ..core.storage import StorageBackend, create_storage_backend
 from ..repositories import EnrollmentRepository
 from ..repositories.course import CourseRepository
 from ..schemas.course import CreateCourseRequest, UpdateCourseRequest
@@ -26,21 +26,15 @@ class CourseService:
         self.repo = repo
         self.enrollment_repo = enrollment_repo
         self.db_mgr = db_mgr or repo.db_manager
-        self.storage = storage
+        self.storage = storage or create_storage_backend(self.db_mgr.config)
         self.log = logging.getLogger(__name__)
 
-    def _list_courses_with_permissions_sync(self, user) -> tuple[List[CourseModel], dict]:
+    @run_in_db_thread
+    def list_courses_with_permissions(self, user) -> tuple[List[CourseModel], dict]:
         all_courses = self.repo.list_all(skip=0, limit=1000)
         visible_courses: List[CourseModel] = []
         for course in all_courses:
-            enrollment = next(
-                (
-                    e
-                    for e in user.enrollments
-                    if e.course_id == course.label and getattr(e, "active", True)
-                ),
-                None,
-            )
+            enrollment = user.get_active_enrollment(course.label)
             context = {
                 "course": course,
                 "enrollment": enrollment,
@@ -84,20 +78,16 @@ class CourseService:
             )
         return visible_courses, permissions
 
-    async def list_courses_with_permissions(self, user) -> tuple[List[CourseModel], dict]:
-        return await self.db_mgr.run_async(self._list_courses_with_permissions_sync, user)
-
-    def _create_course_sync(self, request_model: CreateCourseRequest) -> CourseModel:
+    @run_in_db_thread
+    def create_course(self, request_model: CreateCourseRequest) -> CourseModel:
         existing = self.repo.get(request_model.label)
         if existing:
             raise DatabaseError(f"Course with label '{request_model.label}' already exists.")
         data = request_model.model_dump()
         return self.repo.create(**data)
 
-    async def create_course(self, request_model: CreateCourseRequest) -> CourseModel:
-        return await self.db_mgr.run_async(self._create_course_sync, request_model)
-
-    def _update_course_sync(self, course_id: str, request_model: UpdateCourseRequest) -> CourseModel:
+    @run_in_db_thread
+    def update_course(self, course_id: str, request_model: UpdateCourseRequest) -> CourseModel:
         existing = self.repo.get(course_id)
         if not existing:
             raise DatabaseError(f"Course with label '{course_id}' not found.")
@@ -112,10 +102,9 @@ class CourseService:
         except Exception as e:
             raise DatabaseError(f"Course update failed: {e}") from e
 
-    async def update_course(self, course_id: str, request_model: UpdateCourseRequest) -> CourseModel:
-        return await self.db_mgr.run_async(self._update_course_sync, course_id, request_model)
-
-    def _delete_course_and_collect_assets_sync(self, course_id: str) -> list[str]:
+    @run_in_db_thread
+    def _delete_records(self, course_id: str) -> list[str]:
+        """Delete the course and return the storage keys of its assets."""
         with self.db_mgr.get_session() as session:
             existing = session.get(CourseModel, course_id)
             if not existing:
@@ -131,11 +120,8 @@ class CourseService:
             return asset_keys
 
     async def delete_course(self, course_id: str) -> None:
-        asset_keys = await self.db_mgr.run_async(
-            self._delete_course_and_collect_assets_sync,
-            course_id,
-        )
-        if asset_keys and self.storage is not None:
+        asset_keys = await self._delete_records(course_id)
+        if asset_keys:
             try:
                 await self.storage.delete_many(asset_keys)
             except Exception as e:

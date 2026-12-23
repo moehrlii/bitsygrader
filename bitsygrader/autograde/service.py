@@ -9,7 +9,7 @@ from typing import List, Optional
 from bitsygrader.autograde.queue import DatabaseJobQueue
 from bitsygrader.autograde.worker import AutogradingJob, AutogradingWorker
 from bitsygrader.config.config import BitsyGraderConfig
-from bitsygrader.core.database.connection import DatabaseManager
+from bitsygrader.core.database.connection import DatabaseManager, run_in_db_thread
 from bitsygrader.core.database.locks import DistributedLockManager
 from bitsygrader.core.models import Assignment, LTIGradeOutbox, Submission
 from bitsygrader.core.models.enum import LTIPassbackStatus
@@ -217,7 +217,7 @@ class AutogradingService:
             outbox_id = await self.queue.complete_job(
                 job,
                 worker_owner,
-                stage_lti_outbox=bool(self.lti_client is not None),
+                stage_lti_outbox=self.lti_client is not None,
             )
             self.log.info("Submission %s graded and persisted", job.submission_id)
 
@@ -239,23 +239,16 @@ class AutogradingService:
             )
             raise
 
-    def _load_outbox_entry_sync(self, outbox_id: str) -> Optional[dict]:
+    @run_in_db_thread
+    def _get_undelivered_entry(self, outbox_id: str) -> Optional[LTIGradeOutbox]:
         with self.db_mgr.get_session() as session:
             entry = session.get(LTIGradeOutbox, outbox_id)
             if entry is None or entry.status == LTIPassbackStatus.DELIVERED:
                 return None
-            return {
-                "id": entry.id,
-                "submission_id": entry.submission_id,
-                "lti_course_id": entry.lti_course_id,
-                "lti_assignment_id": entry.lti_assignment_id,
-                "lms_user_id": entry.lms_user_id,
-                "score_given": entry.score_given,
-                "score_maximum": entry.score_maximum,
-                "attempts": entry.attempts,
-            }
+            return entry
 
-    def _mark_outbox_delivered_sync(self, outbox_id: str) -> None:
+    @run_in_db_thread
+    def _mark_delivered(self, outbox_id: str) -> None:
         now = utc_now()
         with self.db_mgr.get_session() as session:
             entry = session.get(LTIGradeOutbox, outbox_id)
@@ -264,7 +257,8 @@ class AutogradingService:
                 entry.delivered_at = now
                 entry.last_error = None
 
-    def _mark_outbox_failed_sync(self, outbox_id: str, error_msg: str) -> None:
+    @run_in_db_thread
+    def _mark_failed(self, outbox_id: str, error_msg: str) -> None:
         now = utc_now()
         with self.db_mgr.get_session() as session:
             entry = session.get(LTIGradeOutbox, outbox_id)
@@ -283,26 +277,26 @@ class AutogradingService:
         if self.lti_client is None:
             return False
 
-        payload = await self.db_mgr.run_async(self._load_outbox_entry_sync, outbox_id)
-        if payload is None:
+        entry = await self._get_undelivered_entry(outbox_id)
+        if entry is None:
             return True
 
         try:
             await self.lti_client.submit_score(
-                payload["lti_course_id"],
-                payload["lti_assignment_id"],
-                payload["lms_user_id"],
-                payload["score_given"],
-                score_max=payload["score_maximum"],
+                entry.lti_course_id,
+                entry.lti_assignment_id,
+                entry.lms_user_id,
+                entry.score_given,
+                score_max=entry.score_maximum,
             )
 
-            await self.db_mgr.run_async(self._mark_outbox_delivered_sync, outbox_id)
+            await self._mark_delivered(outbox_id)
             set_span_attributes(
                 {
                     "component": "autograde_service",
-                    "autograde.lti.assignment_id": payload["lti_assignment_id"],
-                    "autograde.lti.user_id": payload["lms_user_id"],
-                    "autograde.lti.score_sent": payload["score_given"],
+                    "autograde.lti.assignment_id": entry.lti_assignment_id,
+                    "autograde.lti.user_id": entry.lms_user_id,
+                    "autograde.lti.score_sent": entry.score_given,
                 }
             )
             return True
@@ -310,14 +304,10 @@ class AutogradingService:
             self.log.error(
                 "LTI score passback failed for outbox %s (submission %s): %s",
                 outbox_id,
-                payload["submission_id"],
+                entry.submission_id,
                 lti_err,
             )
-            await self.db_mgr.run_async(
-                self._mark_outbox_failed_sync,
-                outbox_id,
-                str(lti_err),
-            )
+            await self._mark_failed(outbox_id, str(lti_err))
             capture_exception(
                 lti_err,
                 tags={
@@ -326,12 +316,13 @@ class AutogradingService:
                 },
                 extra={
                     "outbox_id": outbox_id,
-                    "submission_id": payload["submission_id"],
+                    "submission_id": entry.submission_id,
                 },
             )
             return False
 
-    def _list_due_outbox_ids_sync(self, limit: int = 50) -> list[str]:
+    @run_in_db_thread
+    def _list_due_outbox_ids(self, limit: int = 50) -> list[str]:
         now = utc_now()
         with self.db_mgr.get_session() as session:
             rows = (
@@ -353,7 +344,7 @@ class AutogradingService:
         async with self.lock_mgr.hold("lti_grade_outbox_sweep", ttl_seconds=120) as acquired:
             if not acquired:
                 return 0
-            due_ids = await self.db_mgr.run_async(self._list_due_outbox_ids_sync)
+            due_ids = await self._list_due_outbox_ids()
             delivered = 0
             for oid in due_ids:
                 if await self.deliver_lti_outbox_entry(oid):

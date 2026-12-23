@@ -17,6 +17,7 @@ from ....core.storage import (
     sanitize_relative_path,
 )
 from ....core.utils.hub import HubApiClient
+from ....core.utils.threads import run_in_thread
 from ....preprocessors.factory import ProcessorFactory
 from ....schemas.assignment import AssignmentCreateRequest
 from ..schemas.assignment import (
@@ -185,7 +186,8 @@ class LabAssignmentService:
         except Exception as e:
             return LabAPIResponse.from_exception(e, "Failed to delete assignment")
 
-    def _generate_assignment_sync(self, req: LabAssignmentGenerateRequest) -> dict:
+    @run_in_thread
+    def _generate_preview(self, req: LabAssignmentGenerateRequest) -> dict:
         tmp_root = self.workspace_root / "tmp"
         tmp_root.mkdir(parents=True, exist_ok=True)
         base_dir = Path(tempfile.mkdtemp(prefix="bitsygrader-", dir=tmp_root))
@@ -247,11 +249,7 @@ class LabAssignmentService:
             return LabAPIResponse.error_response("No notebooks provided for generation")
 
         try:
-            data = await asyncio.to_thread(self._generate_assignment_sync, req)
+            data = await self._generate_preview(req)
             return LabAPIResponse.success_response(data)
         except Exception as e:
             return LabAPIResponse.error_response(f"Failed to generate assignment: {str(e)}")
-
-
-def _sanitize_path(base_dir: str | Path, user_input_path: str | Path) -> Path:
-    return sanitize_relative_path(Path(base_dir), user_input_path)

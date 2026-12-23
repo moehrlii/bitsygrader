@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from ..exceptions import DatabaseError
 from ..models.job import DistributedLock
 from ..utils import utc_now
-from .connection import DatabaseManager
+from .connection import DatabaseManager, run_in_db_thread
 
 
 class DistributedLockManager:
@@ -27,7 +27,8 @@ class DistributedLockManager:
     def _new_owner_token(self) -> str:
         return f"{self.instance_prefix}:{uuid.uuid4().hex[:12]}"
 
-    def try_acquire_sync(
+    @run_in_db_thread
+    def try_acquire(
         self,
         name: str,
         ttl_seconds: int = 300,
@@ -81,7 +82,8 @@ class DistributedLockManager:
             # Another replica inserted concurrently
             return None
 
-    def renew_sync(self, name: str, owner_token: str, ttl_seconds: int = 300) -> bool:
+    @run_in_db_thread
+    def renew(self, name: str, owner_token: str, ttl_seconds: int = 300) -> bool:
         now = utc_now()
         expires_at = now + timedelta(seconds=max(1, ttl_seconds))
         with self.db_mgr.get_session() as session:
@@ -98,7 +100,8 @@ class DistributedLockManager:
             res = session.execute(stmt)
             return bool(res.rowcount and res.rowcount > 0)
 
-    def release_sync(self, name: str, owner_token: str) -> bool:
+    @run_in_db_thread
+    def release(self, name: str, owner_token: str) -> bool:
         with self.db_mgr.get_session() as session:
             deleted = (
                 session.query(DistributedLock)
@@ -109,30 +112,6 @@ class DistributedLockManager:
                 .delete(synchronize_session=False)
             )
             return bool(deleted)
-
-    async def try_acquire(
-        self,
-        name: str,
-        ttl_seconds: int = 300,
-        owner_token: str | None = None,
-    ) -> str | None:
-        return await self.db_mgr.run_async(
-            self.try_acquire_sync,
-            name,
-            ttl_seconds,
-            owner_token,
-        )
-
-    async def renew(self, name: str, owner_token: str, ttl_seconds: int = 300) -> bool:
-        return await self.db_mgr.run_async(
-            self.renew_sync,
-            name,
-            owner_token,
-            ttl_seconds,
-        )
-
-    async def release(self, name: str, owner_token: str) -> bool:
-        return await self.db_mgr.run_async(self.release_sync, name, owner_token)
 
     @asynccontextmanager
     async def hold(self, name: str, ttl_seconds: int = 300) -> AsyncIterator[bool]:

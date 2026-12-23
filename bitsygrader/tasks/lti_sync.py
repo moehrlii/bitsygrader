@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Optional
 
+from sqlalchemy.orm import Session, joinedload
+
 from ..config.config import BitsyGraderConfig
-from ..core.database.connection import DatabaseManager
+from ..core.database.connection import DatabaseManager, run_in_db_thread
 from ..core.database.locks import DistributedLockManager
 from ..core.exceptions.config import ConfigurationError
 from ..core.models import Course, Enrollment, User
@@ -178,7 +179,7 @@ class LTISyncTask:
                     continue
                 try:
                     user_ids.add(m.user_id)
-                    await self.db_mgr.run_async(self._process_member_sync, course_id, m)
+                    await self._process_member(course_id, m)
                 except Exception as e:
                     self.log.error(
                         "Failed to process member %s for course %s: %s",
@@ -206,101 +207,81 @@ class LTISyncTask:
                 extra={"course_id": course_id},
             )
 
-    def _process_member_sync(self, lti_course_id: str, member: Member) -> None:
+    @run_in_db_thread
+    def _process_member(self, lti_course_id: str, member: Member) -> None:
         role = UserRole.INSTRUCTOR if member.is_instructor else UserRole.STUDENT
 
         with self.db_mgr.get_session() as session:
-            student = session.query(User).filter_by(lms_user_id=member.user_id).first()
-            if student is None:
-                student = session.get(User, member.user_id)
-            if student is None and member.username:
-                student = session.query(User).filter_by(hub_username=member.username).first()
-
-            if student is None:
-                student = User(
-                    id=member.user_id,
-                    lms_user_id=member.user_id,
-                    first_name=member.given_name or "",
-                    last_name=member.family_name or "",
-                    email=member.email or "",
-                    active=True,
-                )
-                session.add(student)
-                session.flush()
-                self.log.info(
-                    "Created user %s - %s %s",
-                    student.id,
-                    member.given_name,
-                    member.family_name,
-                )
-            else:
-                if student.first_name != (member.given_name or ""):
-                    student.first_name = member.given_name or ""
-                if student.last_name != (member.family_name or ""):
-                    student.last_name = member.family_name or ""
-                if member.email and student.email != member.email:
-                    student.email = member.email
-                if not student.lms_user_id:
-                    student.lms_user_id = member.user_id
-
-            course = session.query(Course).filter_by(lti_id=lti_course_id).first()
-            if course is None:
-                course_label = f"lti_course_{lti_course_id}"
-                course = Course(
-                    label=course_label,
-                    title=f"Course {lti_course_id}",
-                    lti_id=lti_course_id,
-                    active=True,
-                )
-                session.add(course)
-                session.flush()
-                self.log.info("Created course %s with LTI ID %s", course_label, lti_course_id)
+            user = self._create_or_update_user(session, member)
+            course = self._get_or_create_course(session, lti_course_id)
 
             enrollment = (
                 session.query(Enrollment)
-                .filter_by(user_id=student.id, course_id=course.label)
+                .filter_by(user_id=user.id, course_id=course.label)
                 .first()
             )
-            if enrollment is not None:
-                if enrollment.role != role:
-                    enrollment.role = role
-                if not enrollment.active:
-                    enrollment.active = True
-            else:
-                session.add(
-                    Enrollment(
-                        user_id=student.id,
-                        course_id=course.label,
-                        role=role,
-                        active=True,
-                    )
-                )
+            if enrollment is None:
+                enrollment = Enrollment(user_id=user.id, course_id=course.label)
+                session.add(enrollment)
+            enrollment.role = role
+            enrollment.active = True
 
-    def _deactivate_missing_enrollments_sync(
-        self,
-        lti_course_id: str,
-        current_lms_user_ids: set[str],
-    ) -> int:
+    def _create_or_update_user(self, session: Session, member: Member) -> User:
+        user = session.query(User).filter_by(lms_user_id=member.user_id).first()
+        if user is None:
+            user = session.get(User, member.user_id)
+        if user is None and member.username:
+            user = session.query(User).filter_by(hub_username=member.username).first()
+
+        if user is None:
+            user = User(id=member.user_id, email="", active=True)
+            session.add(user)
+            self.log.info(
+                "Creating user %s - %s %s",
+                member.user_id,
+                member.given_name,
+                member.family_name,
+            )
+
+        user.first_name = member.given_name or ""
+        user.last_name = member.family_name or ""
+        user.email = member.email or user.email
+        user.lms_user_id = user.lms_user_id or member.user_id
+        session.flush()
+        return user
+
+    def _get_or_create_course(self, session: Session, lti_course_id: str) -> Course:
+        course = session.query(Course).filter_by(lti_id=lti_course_id).first()
+        if course is None:
+            course = Course(
+                label=f"lti_course_{lti_course_id}",
+                title=f"Course {lti_course_id}",
+                lti_id=lti_course_id,
+                active=True,
+            )
+            session.add(course)
+            session.flush()
+            self.log.info("Created course %s with LTI ID %s", course.label, lti_course_id)
+        return course
+
+    @run_in_db_thread
+    def _deactivate_enrollments(self, lti_course_id: str, keep_lms_user_ids: set[str]) -> int:
+        """Deactivate all enrollments of the course except for the given LMS users."""
         with self.db_mgr.get_session() as session:
             course = session.query(Course).filter_by(lti_id=lti_course_id).first()
             if course is None:
                 return 0
 
-            active_enrollments = (
+            enrollments = (
                 session.query(Enrollment)
+                .options(joinedload(Enrollment.user))
                 .filter_by(course_id=course.label, active=True)
                 .all()
             )
             deactivated = 0
-            for enrollment in active_enrollments:
-                student = session.get(User, enrollment.user_id)
-                if student is None:
-                    continue
-                student_in_lms = (
-                    student.id in current_lms_user_ids
-                    or (student.lms_user_id and student.lms_user_id in current_lms_user_ids)
-                )
-                if not student_in_lms:
+            for enrollment in enrollments:
+                user = enrollment.user
+                if user.id not in keep_lms_user_ids and user.lms_user_id not in keep_lms_user_ids:
                     enrollment.active = False
                     deactivated += 1
             return deactivated
@@ -311,11 +292,7 @@ class LTISyncTask:
         current_lms_user_ids: set[str],
     ) -> None:
         try:
-            count = await self.db_mgr.run_async(
-                self._deactivate_missing_enrollments_sync,
-                lti_course_id,
-                current_lms_user_ids,
-            )
+            count = await self._deactivate_enrollments(lti_course_id, current_lms_user_ids)
             if count > 0:
                 self.log.info(
                     "Deactivated %s enrollments for LTI course %s",
@@ -334,26 +311,9 @@ class LTISyncTask:
                 extra={"course_id": lti_course_id},
             )
 
-    def _deactivate_all_enrollments_sync(self, lti_course_id: str) -> int:
-        with self.db_mgr.get_session() as session:
-            course = session.query(Course).filter_by(lti_id=lti_course_id).first()
-            if course is None:
-                return 0
-            active_enrollments = (
-                session.query(Enrollment)
-                .filter_by(course_id=course.label, active=True)
-                .all()
-            )
-            for enrollment in active_enrollments:
-                enrollment.active = False
-            return len(active_enrollments)
-
     async def _deactivate_all_enrollments_for_course(self, lti_course_id: str) -> None:
         try:
-            count = await self.db_mgr.run_async(
-                self._deactivate_all_enrollments_sync,
-                lti_course_id,
-            )
+            count = await self._deactivate_enrollments(lti_course_id, set())
             if count > 0:
                 self.log.warning(
                     "Deactivated all %s enrollments for LTI course %s - no members found in LMS",

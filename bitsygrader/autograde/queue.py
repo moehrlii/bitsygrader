@@ -4,14 +4,14 @@ import asyncio
 import logging
 import os
 import socket
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Optional
 
 from sqlalchemy import and_, or_, update
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import Session, selectinload
 
 from bitsygrader.autograde.worker import AutogradingJob
-from bitsygrader.core.database.connection import DatabaseManager
+from bitsygrader.core.database.connection import DatabaseManager, run_in_db_thread
 from bitsygrader.core.models import (
     Assignment,
     Grade,
@@ -28,29 +28,6 @@ from bitsygrader.core.models.enum import (
     SubmissionStatus,
 )
 from bitsygrader.core.utils import utc_now
-
-
-class JobQueue:
-    """#! Legacy in-memory queue."""
-
-    def __init__(self, max_size: int = 100):
-        self.queue: asyncio.Queue[AutogradingJob] = asyncio.Queue(maxsize=max_size)
-        self.log = logging.getLogger("JobQueue")
-
-    async def add_job(self, job: AutogradingJob):
-        await self.queue.put(job)
-        self.log.debug("Added job %s. Queue size: %s", job.id, self.queue.qsize())
-
-    async def get_job(self) -> AutogradingJob:
-        job = await self.queue.get()
-        self.log.debug("Retrieved job %s. Queue size: %s", job.id, self.queue.qsize())
-        return job
-
-    def task_done(self):
-        self.queue.task_done()
-
-    async def wait_empty(self):
-        await self.queue.join()
 
 
 class DatabaseJobQueue:
@@ -84,48 +61,36 @@ class DatabaseJobQueue:
         except asyncio.TimeoutError:
             pass
 
-    def _enqueue_sync(self, submission_id: str, assignment_id: str) -> str:
-        now = utc_now()
+    @run_in_db_thread
+    def _create_or_reset_job(self, submission_id: str, assignment_id: str) -> str:
         with self.db_mgr.get_session() as session:
-            existing = (
-                session.query(GradingJob)
-                .filter(GradingJob.submission_id == submission_id)
-                .first()
-            )
-            if existing is not None:
-                existing.status = GradingJobStatus.QUEUED
-                existing.attempts = 0
-                existing.max_attempts = self.max_attempts
-                existing.locked_by = None
-                existing.lease_expires_at = None
-                existing.available_at = now
-                existing.last_error = None
-                existing.completed_at = None
-                session.flush()
-                return existing.id
+            job = session.query(GradingJob).filter_by(submission_id=submission_id).first()
+            if job is None:
+                job = GradingJob(
+                    id=new_uuid(),
+                    submission_id=submission_id,
+                    assignment_id=assignment_id,
+                )
+                session.add(job)
 
-            job_row = GradingJob(
-                id=new_uuid(),
-                submission_id=submission_id,
-                assignment_id=assignment_id,
-                status=GradingJobStatus.QUEUED,
-                attempts=0,
-                max_attempts=self.max_attempts,
-                available_at=now,
-            )
-            session.add(job_row)
-            session.flush()
-            return job_row.id
+            job.status = GradingJobStatus.QUEUED
+            job.attempts = 0
+            job.max_attempts = self.max_attempts
+            job.available_at = utc_now()
+            job.last_error = None
+            job.completed_at = None
+            self._release_lease(job)
+            return job.id
 
     async def enqueue_submission(self, submission_id: str, assignment_id: str) -> str:
-        job_id = await self.db_mgr.run_async(self._enqueue_sync, submission_id, assignment_id)
+        job_id = await self._create_or_reset_job(submission_id, assignment_id)
         self.notify_local_workers()
         return job_id
 
-    def _cancel_for_submissions_sync(self, submission_ids: list[str]) -> int:
+    @run_in_db_thread
+    def cancel_for_submissions(self, submission_ids: list[str]) -> int:
         if not submission_ids:
             return 0
-        now = utc_now()
         with self.db_mgr.get_session() as session:
             stmt = (
                 update(GradingJob)
@@ -137,7 +102,7 @@ class DatabaseJobQueue:
                 )
                 .values(
                     status=GradingJobStatus.CANCELLED,
-                    completed_at=now,
+                    completed_at=utc_now(),
                     locked_by=None,
                     lease_expires_at=None,
                 )
@@ -145,14 +110,11 @@ class DatabaseJobQueue:
             res = session.execute(stmt)
             return int(res.rowcount or 0)
 
-    async def cancel_for_submissions(self, submission_ids: list[str]) -> int:
-        return await self.db_mgr.run_async(self._cancel_for_submissions_sync, submission_ids)
-
-    def _recover_orphaned_sync(self) -> int:
+    @run_in_db_thread
+    def _requeue_orphans(self) -> int:
         now = utc_now()
-        recovered = 0
         with self.db_mgr.get_session() as session:
-            # 1. Enqueue any SUBMITTED submissions missing a GradingJob row
+            # Submissions that never made it into the queue
             orphaned_subs = (
                 session.query(Submission)
                 .outerjoin(GradingJob, GradingJob.submission_id == Submission.id)
@@ -168,27 +130,30 @@ class DatabaseJobQueue:
                         id=new_uuid(),
                         submission_id=sub.id,
                         assignment_id=sub.assignment_id,
-                        status=GradingJobStatus.QUEUED,
-                        attempts=0,
                         max_attempts=self.max_attempts,
                         available_at=now,
                     )
                 )
-                recovered += 1
 
-            # 2. Reclaim any stale RUNNING leases
-            recovered += self._reclaim_expired_leases_in_session(session, now)
-
-        return recovered
+            return len(orphaned_subs) + self._reclaim_expired_leases(session, now)
 
     async def recover_orphaned_submissions(self) -> int:
-        count = await self.db_mgr.run_async(self._recover_orphaned_sync)
+        count = await self._requeue_orphans()
         if count > 0:
             self.notify_local_workers()
         return count
 
     @staticmethod
-    def _reclaim_expired_leases_in_session(session, now) -> int:
+    def _release_lease(job: GradingJob) -> None:
+        job.locked_by = None
+        job.lease_expires_at = None
+
+    def _finish(self, job: GradingJob, status: GradingJobStatus) -> None:
+        job.status = status
+        job.completed_at = utc_now()
+        self._release_lease(job)
+
+    def _reclaim_expired_leases(self, session: Session, now: datetime) -> int:
         expired_jobs = (
             session.query(GradingJob)
             .filter(
@@ -201,30 +166,27 @@ class DatabaseJobQueue:
         reclaimed = 0
         for job in expired_jobs:
             if job.attempts >= job.max_attempts:
-                job.status = GradingJobStatus.FAILED
-                job.completed_at = now
-                job.locked_by = None
-                job.lease_expires_at = None
+                self._finish(job, GradingJobStatus.FAILED)
                 job.last_error = (
                     job.last_error
                     or "Exceeded maximum attempts after worker lease expiration."
                 )
             else:
                 job.status = GradingJobStatus.QUEUED
-                job.locked_by = None
-                job.lease_expires_at = None
                 job.available_at = now
+                self._release_lease(job)
                 reclaimed += 1
         return reclaimed
 
-    def _claim_next_job_sync(self, worker_owner: str) -> Optional[AutogradingJob]:
+    @run_in_db_thread
+    def claim_next_job(self, worker_owner: str) -> Optional[AutogradingJob]:
         now = utc_now()
         lease_until = now + timedelta(seconds=self.lease_seconds)
 
         for _ in range(3):
             claimed_job_id: Optional[str] = None
             with self.db_mgr.get_session() as session:
-                self._reclaim_expired_leases_in_session(session, now)
+                self._reclaim_expired_leases(session, now)
 
                 is_postgres = session.bind is not None and session.bind.dialect.name == "postgresql"
                 query = (
@@ -274,7 +236,7 @@ class DatabaseJobQueue:
                     claimed_job_id = candidate_row.id
 
             if claimed_job_id is not None:
-                loaded = self._load_autograding_job_sync(claimed_job_id)
+                loaded = self._load_job(claimed_job_id)
                 if loaded is not None:
                     return loaded
                 # Underlying submission was archived or deleted; loop to next job
@@ -282,7 +244,7 @@ class DatabaseJobQueue:
 
         return None
 
-    def _load_autograding_job_sync(self, job_id: str) -> Optional[AutogradingJob]:
+    def _load_job(self, job_id: str) -> Optional[AutogradingJob]:
         with self.db_mgr.get_session() as session:
             job_row = session.get(GradingJob, job_id)
             if job_row is None:
@@ -304,10 +266,7 @@ class DatabaseJobQueue:
                 .first()
             )
             if submission is None or submission.status == SubmissionStatus.ARCHIVED:
-                job_row.status = GradingJobStatus.CANCELLED
-                job_row.completed_at = utc_now()
-                job_row.locked_by = None
-                job_row.lease_expires_at = None
+                self._finish(job_row, GradingJobStatus.CANCELLED)
                 return None
 
             assignment = (
@@ -321,22 +280,9 @@ class DatabaseJobQueue:
                 .first()
             )
             if assignment is None:
-                job_row.status = GradingJobStatus.CANCELLED
-                job_row.completed_at = utc_now()
-                job_row.locked_by = None
-                job_row.lease_expires_at = None
+                self._finish(job_row, GradingJobStatus.CANCELLED)
                 return None
 
-            _ = assignment.course
-            _ = list(assignment.assets)
-            for nb in assignment.notebooks:
-                _ = list(nb.cells)
-            _ = submission.user
-            for ns in submission.notebook_submissions:
-                _ = list(ns.cell_submissions)
-                _ = list(ns.grades)
-
-            session.expunge_all()
             return AutogradingJob(
                 submission.id,
                 assignment,
@@ -344,10 +290,8 @@ class DatabaseJobQueue:
                 job_id=job_id,
             )
 
-    async def claim_next_job(self, worker_owner: str) -> Optional[AutogradingJob]:
-        return await self.db_mgr.run_async(self._claim_next_job_sync, worker_owner)
-
-    def _renew_lease_sync(self, job_id: str, worker_owner: str) -> bool:
+    @run_in_db_thread
+    def renew_lease(self, job_id: str, worker_owner: str) -> bool:
         now = utc_now()
         lease_until = now + timedelta(seconds=self.lease_seconds)
         with self.db_mgr.get_session() as session:
@@ -365,25 +309,19 @@ class DatabaseJobQueue:
             res = session.execute(stmt)
             return bool(res.rowcount and res.rowcount > 0)
 
-    async def renew_lease(self, job_id: str, worker_owner: str) -> bool:
-        return await self.db_mgr.run_async(self._renew_lease_sync, job_id, worker_owner)
-
-    def _complete_job_sync(
+    @run_in_db_thread
+    def complete_job(
         self,
         job: AutogradingJob,
         worker_owner: str,
+        *,
         stage_lti_outbox: bool = True,
     ) -> Optional[str]:
-        now = utc_now()
-        outbox_id: Optional[str] = None
-
+        """Store the grades and return the ID of the LTI outbox entry"""
         with self.db_mgr.get_session() as session:
             job_row = session.get(GradingJob, job.id)
             if job_row is not None:
-                job_row.status = GradingJobStatus.COMPLETED
-                job_row.completed_at = now
-                job_row.locked_by = None
-                job_row.lease_expires_at = None
+                self._finish(job_row, GradingJobStatus.COMPLETED)
                 job_row.last_error = None
 
             submission = (
@@ -405,121 +343,75 @@ class DatabaseJobQueue:
                 ).delete(synchronize_session=False)
                 session.flush()
 
-            new_grades: list[Grade] = []
-            for _nb_sub_id, cells in job.grades.items():
-                for _cell_id, grade in cells.items():
-                    new_grades.append(grade)  # type: ignore[arg-type]
-
-            if new_grades:
-                session.add_all(new_grades)
-                session.flush()
+            grades = [grade for cells in job.grades.values() for grade in cells.values()]
+            session.add_all(grades)
 
             submission.status = SubmissionStatus.GRADED
-            submission.graded_at = now
+            submission.graded_at = utc_now()
             submission.graded_by = "autograder"
 
-            if (
-                stage_lti_outbox
-                and job.assignment.lti_id
-                and getattr(job.assignment, "course", None) is not None
-                and job.assignment.course.lti_id
-                and submission.user is not None
-                and submission.user.lms_user_id
-            ):
-                achieved = sum(g.final_score for g in new_grades)
-                max_possible = sum(
-                    cell.max_score
-                    for nb in job.assignment.notebooks
-                    for cell in nb.cells
-                    if cell.is_grade
-                )
-                if max_possible <= 0:
-                    scaled_score = 0.0
-                    score_max = None
-                else:
-                    remote_max = getattr(job.assignment, "score_maximum", None) or max_possible
-                    proportion = min(max(achieved / max_possible, 0.0), 1.0)
-                    scaled_score = proportion * remote_max
-                    score_max = max_possible
+            if stage_lti_outbox:
+                return self._stage_lti_score(session, job.assignment, submission, grades)
+            return None
 
-                existing_outbox = (
-                    session.query(LTIGradeOutbox)
-                    .filter(LTIGradeOutbox.submission_id == submission.id)
-                    .first()
-                )
-                if existing_outbox is not None:
-                    existing_outbox.lti_course_id = job.assignment.course.lti_id
-                    existing_outbox.lti_assignment_id = job.assignment.lti_id
-                    existing_outbox.lms_user_id = submission.user.lms_user_id
-                    existing_outbox.score_given = scaled_score
-                    existing_outbox.score_maximum = score_max
-                    existing_outbox.status = LTIPassbackStatus.PENDING
-                    existing_outbox.attempts = 0
-                    existing_outbox.next_attempt_at = now
-                    existing_outbox.last_error = None
-                    existing_outbox.delivered_at = None
-                    outbox_id = existing_outbox.id
-                else:
-                    outbox = LTIGradeOutbox(
-                        id=new_uuid(),
-                        submission_id=submission.id,
-                        lti_course_id=job.assignment.course.lti_id,
-                        lti_assignment_id=job.assignment.lti_id,
-                        lms_user_id=submission.user.lms_user_id,
-                        score_given=scaled_score,
-                        score_maximum=score_max,
-                        status=LTIPassbackStatus.PENDING,
-                        attempts=0,
-                        next_attempt_at=now,
-                    )
-                    session.add(outbox)
-                    session.flush()
-                    outbox_id = outbox.id
-
-        return outbox_id
-
-    async def complete_job(
-        self,
-        job: AutogradingJob,
-        worker_owner: str,
-        *,
-        stage_lti_outbox: bool = True,
+    @staticmethod
+    def _stage_lti_score(
+        session: Session,
+        assignment: Assignment,
+        submission: Submission,
+        grades: list[Grade],
     ) -> Optional[str]:
-        return await self.db_mgr.run_async(
-            self._complete_job_sync,
-            job,
-            worker_owner,
-            stage_lti_outbox,
-        )
+        user = submission.user
+        if not (assignment.lti_id and assignment.course.lti_id and user.lms_user_id):
+            return None
 
-    def _fail_job_sync(self, job_id: str, error_msg: str) -> GradingJobStatus:
-        now = utc_now()
+        achieved = sum(grade.final_score for grade in grades)
+        max_possible = assignment.max_score
+
+        entry = session.query(LTIGradeOutbox).filter_by(submission_id=submission.id).first()
+        if entry is None:
+            entry = LTIGradeOutbox(id=new_uuid(), submission_id=submission.id)
+            session.add(entry)
+
+        entry.lti_course_id = assignment.course.lti_id
+        entry.lti_assignment_id = assignment.lti_id
+        entry.lms_user_id = user.lms_user_id
+        entry.score_given = min(max(achieved, 0.0), max_possible)
+        entry.score_maximum = max_possible if max_possible > 0 else None
+        entry.status = LTIPassbackStatus.PENDING
+        entry.attempts = 0
+        entry.next_attempt_at = utc_now()
+        entry.last_error = None
+        entry.delivered_at = None
+        return entry.id
+
+    @run_in_db_thread
+    def _requeue_or_fail(self, job_id: str, error_msg: str) -> GradingJobStatus:
         with self.db_mgr.get_session() as session:
             job_row = session.get(GradingJob, job_id)
             if job_row is None:
                 return GradingJobStatus.FAILED
 
-            job_row.locked_by = None
-            job_row.lease_expires_at = None
             job_row.last_error = error_msg
 
             if job_row.attempts < job_row.max_attempts:
                 backoff_seconds = min(60, 2 ** max(0, job_row.attempts - 1))
                 job_row.status = GradingJobStatus.QUEUED
-                job_row.available_at = now + timedelta(seconds=backoff_seconds)
+                job_row.available_at = utc_now() + timedelta(seconds=backoff_seconds)
+                self._release_lease(job_row)
                 return GradingJobStatus.QUEUED
 
-            job_row.status = GradingJobStatus.FAILED
-            job_row.completed_at = now
+            self._finish(job_row, GradingJobStatus.FAILED)
             return GradingJobStatus.FAILED
 
     async def fail_job(self, job_id: str, error_msg: str) -> GradingJobStatus:
-        status = await self.db_mgr.run_async(self._fail_job_sync, job_id, error_msg)
+        status = await self._requeue_or_fail(job_id, error_msg)
         if status == GradingJobStatus.QUEUED:
             self.notify_local_workers()
         return status
 
-    def _has_active_jobs_sync(self) -> bool:
+    @run_in_db_thread
+    def _has_active_jobs(self) -> bool:
         with self.db_mgr.get_session() as session:
             return (
                 session.query(GradingJob.id)
@@ -536,7 +428,7 @@ class DatabaseJobQueue:
     async def wait_empty(self, timeout: float = 30.0) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
-        while await self.db_mgr.run_async(self._has_active_jobs_sync):
+        while await self._has_active_jobs():
             if loop.time() >= deadline:
                 raise asyncio.TimeoutError("Timed out waiting for grading queue to drain")
             await asyncio.sleep(0.05)

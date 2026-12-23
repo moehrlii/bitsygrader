@@ -7,7 +7,7 @@ from tornado.iostream import StreamClosedError
 from tornado.web import HTTPError
 
 from ..core.auth import require_permission
-from ..core.auth.decorators import _evaluate_permission_sync
+from ..core.auth.decorators import authorize
 from ..core.exceptions.database import DatabaseError
 from ..core.storage import ArchiveAssetEntry, stream_assignment_bundle_tar_gz
 from ..schemas.assignment import (
@@ -119,19 +119,13 @@ class AssignmentFetchHandler(BaseHandler):
         show_solution = solution_param == "true"
 
         if show_solution:
-            allowed, err_code, err_reason, _ = await self.db_mgr.run_async(
-                _evaluate_permission_sync,
+            await authorize(
                 self.db_mgr,
                 user,
                 "assignment:fetch_solution",
-                course_id,
-                assignment_id,
+                course_id=course_id,
+                assignment_id=assignment_id,
             )
-            if not allowed:
-                raise HTTPError(
-                    status_code=err_code or 403,
-                    log_message=err_reason or "You do not have permission to view solutions",
-                )
 
         try:
             notebooks, assets = await self.assignment_service.fetch_assignment(

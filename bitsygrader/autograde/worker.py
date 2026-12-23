@@ -157,7 +157,7 @@ class AutogradingWorker:
                     storage_key=asset.id,
                     size=asset.size,
                 )
-                for asset in (getattr(job.assignment, "assets", None) or [])
+                for asset in job.assignment.assets
             ]
 
             for notebook in job.assignment.notebooks:

@@ -9,14 +9,12 @@ from uuid import uuid4
 
 from jupyterhub.services.auth import HubAuthenticated, UserNotAllowed
 from jupyterhub.utils import url_path_join
-from sqlalchemy.orm import joinedload
 from tornado import httputil
 from tornado.log import app_log
 from tornado.web import HTTPError, RequestHandler
 
 from ..core.models import User
 from ..core.observability import capture_exception, set_span_attributes, set_user_context
-from ..core.utils.hub import HubApiClient
 from ..repositories.asset import AssignmentAssetRepository
 from ..repositories.assignment import AssignmentRepository
 from ..repositories.course import CourseRepository
@@ -99,11 +97,11 @@ class BaseHandler(HubAuthenticated, RequestHandler):
     ):
         super().__init__(application, request, **kwargs)
         self.db_mgr = self.application.db_mgr
-        self.storage = getattr(self.application, "storage", None)
-        self.config = getattr(self.application, "config", None) or self.settings.get("config")
+        self.storage = self.application.storage
+        self.config = self.application.config
         self.log = logging.getLogger(__name__)
         self.lti_client = self.application.lti_client
-        self.hub_client = getattr(self.application, "hub_client", None) or HubApiClient()
+        self.hub_client = self.application.hub_client
         self._resolved_user_pair: Optional[tuple[Any, Any]] = None
 
     def _initialize(self):
@@ -160,107 +158,6 @@ class BaseHandler(HubAuthenticated, RequestHandler):
         super().on_finish()
         self.db_mgr.remove_session()
 
-    def _configured_lms_claim_path(self) -> Optional[str]:
-        lti_cfg = getattr(self.config, "lti", None) if self.config is not None else None
-        if lti_cfg is None:
-            return None
-        val = getattr(lti_cfg, "auth_state_lms_id_claim", None)
-        return val.strip() if isinstance(val, str) and val.strip() else None
-
-    def _lookup_user_sync(self, hub_username: str, lms_id: Optional[str] = None) -> Optional[User]:
-        with self.db_mgr.get_session() as session:
-            user = (
-                session.query(User)
-                .options(joinedload(User.enrollments))
-                .filter(User.hub_username == hub_username)
-                .first()
-            )
-            if user is None:
-                user = (
-                    session.query(User)
-                    .options(joinedload(User.enrollments))
-                    .filter(User.id == hub_username)
-                    .first()
-                )
-            if user is None:
-                user = (
-                    session.query(User)
-                    .options(joinedload(User.enrollments))
-                    .filter(User.lms_user_id == (lms_id or hub_username))
-                    .first()
-                )
-            if user is not None:
-                if not user.hub_username and user.id == hub_username:
-                    user.hub_username = hub_username
-                    session.flush()
-                _ = list(user.enrollments)
-                session.expunge_all()
-            return user
-
-    def _provision_or_link_user_sync(self, hub_username: str, auth_state: dict) -> Optional[User]:
-        lms_sub = _extract_lms_user_id_from_auth_state(
-            auth_state,
-            hub_username,
-            claim_path=self._configured_lms_claim_path(),
-        )
-        first_name, last_name, email = _extract_profile_from_auth_state(auth_state)
-
-        with self.db_mgr.get_session() as session:
-            # 1. Check if already linked by hub_username
-            existing = (
-                session.query(User)
-                .options(joinedload(User.enrollments))
-                .filter(User.hub_username == hub_username)
-                .first()
-            )
-            # 2. Check if pre-synced via NRPS under LTI `sub` (`lms_user_id`)
-            if existing is None:
-                existing = (
-                    session.query(User)
-                    .options(joinedload(User.enrollments))
-                    .filter(User.lms_user_id == lms_sub)
-                    .first()
-                )
-            # 3. Check legacy primary key match
-            if existing is None:
-                existing = (
-                    session.query(User)
-                    .options(joinedload(User.enrollments))
-                    .filter(User.id == hub_username)
-                    .first()
-                )
-
-            if existing is not None:
-                if not existing.hub_username:
-                    existing.hub_username = hub_username
-                if lms_sub and not existing.lms_user_id:
-                    existing.lms_user_id = lms_sub
-                if first_name and not existing.first_name:
-                    existing.first_name = first_name
-                if last_name and not existing.last_name:
-                    existing.last_name = last_name
-                if email and not existing.email:
-                    existing.email = email
-                session.flush()
-                session.refresh(existing)
-            else:
-                existing = User(
-                    id=hub_username,
-                    hub_username=hub_username,
-                    lms_user_id=lms_sub,
-                    first_name=first_name,
-                    last_name=last_name,
-                    email=email,
-                    active=True,
-                )
-                session.add(existing)
-                session.flush()
-                session.refresh(existing)
-
-            _ = list(existing.enrollments)
-            session.expunge_all()
-            return existing
-
     def _attach_user_observability(self, raw_user: dict, user: User) -> None:
         setattr(user, "is_admin", raw_user.get("admin", False))
         try:
@@ -302,7 +199,7 @@ class BaseHandler(HubAuthenticated, RequestHandler):
             self.log.warning("Authenticated user payload missing 'name'")
             return None, None
 
-        user = await self.db_mgr.run_async(self._lookup_user_sync, hub_username)
+        user = await self.db_mgr.run_async(self.user_repo.get_by_hub_username, hub_username)
 
         if not user:
             auth_state: dict = {}
@@ -322,11 +219,21 @@ class BaseHandler(HubAuthenticated, RequestHandler):
                     exc,
                 )
 
+            lms_user_id = _extract_lms_user_id_from_auth_state(
+                auth_state,
+                hub_username,
+                claim_path=self.config.lti.auth_state_lms_id_claim,
+            )
+            first_name, last_name, email = _extract_profile_from_auth_state(auth_state)
+
             try:
                 user = await self.db_mgr.run_async(
-                    self._provision_or_link_user_sync,
+                    self.user_repo.link_or_create,
                     hub_username,
-                    auth_state,
+                    lms_user_id,
+                    first_name,
+                    last_name,
+                    email,
                 )
             except Exception as exc:
                 self.log.error("Failed to auto-provision user %s: %s", hub_username, exc)
@@ -340,8 +247,6 @@ class BaseHandler(HubAuthenticated, RequestHandler):
                 )
                 return None, None
 
-            if not user:
-                return None, None
             self.log.info(
                 "Resolved/provisioned user record id='%s' (hub_username='%s', lms_user_id='%s')",
                 user.id,
