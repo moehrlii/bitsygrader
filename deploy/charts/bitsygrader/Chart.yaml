@@ -2,8 +2,8 @@ apiVersion: v2
 name: bitsygrader
 description: BitsyGrader service for k8s
 type: application
-version: 0.1.0
-appVersion: "0.0.6"
+version: 0.0.7
+appVersion: "0.0.7"
 kubeVersion: ">=1.28.0-0"
 home: https://github.com/moehrlii/bitsygrader
 sources:

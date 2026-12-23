@@ -2,7 +2,7 @@ from typing import List, Dict
 
 from .extensions.lab import load_jupyter_server_extension as load_lab_extension
 
-__version__ = '0.0.6'
+__version__ = '0.0.7'
 
 def _jupyter_labextension_paths() -> List[Dict[str, str]]:
     return [{

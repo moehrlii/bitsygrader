@@ -1,6 +1,6 @@
 {
   "name": "@bytechallenge/bitsygrader",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "description": "BitsyGrader - JupyterHub notebook assignments and grading with LTI support",
   "keywords": [
     "jupyter",

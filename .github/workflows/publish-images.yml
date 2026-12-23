@@ -1,4 +1,4 @@
-name: Publish images to GHCR
+name: Publish to GHCR
 
 on:
   push:
@@ -76,3 +76,39 @@ jobs:
         run: |
           docker push "$IMAGE:$VERSION"
           docker push "$IMAGE-singleuser:$VERSION"
+
+  publish-chart:
+    name: Publish Helm chart
+    needs: build-and-publish
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: Check versions
+        run: |
+          VERSION="${TAG#v}"
+          grep -Fx "version: $VERSION" deploy/charts/bitsygrader/Chart.yaml
+          grep -F "tag: \"$VERSION\"" deploy/charts/bitsygrader/z2jh-values.yaml
+
+      - name: Package chart
+        run: |
+          helm lint --strict deploy/charts/bitsygrader
+          helm package deploy/charts/bitsygrader
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push chart
+        run: helm push "bitsygrader-${TAG#v}.tgz" "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts"
